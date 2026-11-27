@@ -1,7 +1,7 @@
 from collections import deque
 import numpy as np
 
-from src.features import array_to_features
+from src.features import array_to_features, is_speech_like
 
 # Feature indices from src/features.py:
 # 0:rms, 1:crest, 2:kurt, 3:flatness, 4:centroid,
@@ -44,9 +44,22 @@ class Debouncer:
 
 def analyze_audio(y: np.ndarray, sr: int, bundle: dict) -> dict:
     """Run feature extraction, LOF anomaly scoring, health score, and physics fault typing."""
-    feats = array_to_features(y, sr=sr)
+    threshold = float(bundle["threshold"])
+
+    # Block human-speech chunks before anomaly scoring so voices do not trigger alarms
+    if is_speech_like(y, sr=sr):
+        return {
+            "score": 0.0,
+            "threshold": threshold,
+            "is_abnormal": False,
+            "is_voice": True,
+            "health": 100,
+            "fault": "voice_ignored",
+        }
+
+    feats = array_to_features(y, sr=sr, ignore_speech=True)
     if len(feats) == 0:
-        raise ValueError("Audio clip is too short (must be at least 1 second).")
+        raise ValueError("Audio clip is too short or consisted entirely of filtered speech.")
 
     log_cols = bundle["log_cols"]
     X_log = feats.copy()
@@ -56,7 +69,6 @@ def analyze_audio(y: np.ndarray, sr: int, bundle: dict) -> dict:
     clip_s = bundle["scaler"].transform(clip_vec)
 
     score = float(-bundle["model"].decision_function(clip_s)[0])
-    threshold = float(bundle["threshold"])
     is_abnormal = score > threshold
     health = compute_health(score, threshold)
     fault = classify_fault(clip_s[0, :15]) if is_abnormal else "normal"
@@ -65,6 +77,7 @@ def analyze_audio(y: np.ndarray, sr: int, bundle: dict) -> dict:
         "score": score,
         "threshold": threshold,
         "is_abnormal": is_abnormal,
+        "is_voice": False,
         "health": health,
         "fault": fault,
     }
