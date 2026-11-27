@@ -1199,8 +1199,8 @@
   // ==========================================================================
   function updateOverviewKpis(machines) {
     const totalCount = machines.length;
-    const alarmCount = machines.filter((m) => m.alarm || m.is_abnormal).length;
-    const healthyCount = machines.filter((m) => !m.alarm && m.health >= 70).length;
+    const alarmCount = machines.filter((m) => !m.is_voice && (m.alarm || m.is_abnormal)).length;
+    const healthyCount = machines.filter((m) => (!m.alarm || m.is_voice) && m.health >= 70).length;
 
     let avgHealth = 100;
     if (totalCount > 0) {
@@ -1251,7 +1251,12 @@
       let barColor = "#38A987";
       let statusHtml = `<span class="asset-status-pill status-healthy"><span class="status-dot dot-ok"></span> Healthy</span>`;
 
-      if (m.alarm) {
+      const isVoice = m.is_voice || m.fault === "VOICE_IGNORED";
+      if (isVoice) {
+        healthColorClass = "health-ok";
+        barColor = "#38A987";
+        statusHtml = `<span class="asset-status-pill status-voice"><span class="status-dot dot-voice"></span> Speech Filtered</span>`;
+      } else if (m.alarm) {
         healthColorClass = "health-alarm";
         barColor = "#E56F75";
         statusHtml = `<span class="asset-status-pill status-alarm">Alarm</span>`;
@@ -1270,6 +1275,9 @@
 
       const angleStr = `${m.enrolled_angle >= 0 ? "+" : ""}${m.enrolled_angle.toFixed(0)}°`;
       const scoreStr = `${m.score >= 0 ? "+" : ""}${m.score.toFixed(2)}`;
+      const threshStr = `${m.threshold >= 0 ? "+" : ""}${Number(m.threshold || 0).toFixed(2)}`;
+      const faultLabel = isVoice ? "SPEECH FILTERED" : m.fault;
+      const faultColor = isVoice ? "var(--accent-lavender)" : (m.fault === "NORMAL" ? "inherit" : "var(--status-alarm)");
 
       if (isInitial) {
         card = document.createElement("div");
@@ -1295,7 +1303,7 @@
 
           <div class="asset-card-row-meta">
             <span class="asset-meta-text">
-              Fault: <span class="asset-meta-highlight card-fault-slot" style="color: ${m.fault === 'NORMAL' ? 'inherit' : 'var(--status-alarm)'};">${m.fault}</span> · Score: <span class="asset-meta-highlight card-score-slot">${scoreStr}</span> · Angle: <span class="asset-meta-highlight card-angle-slot">${angleStr}</span>
+              Fault: <span class="asset-meta-highlight card-fault-slot" style="color: ${faultColor};">${faultLabel}</span> · Score: <span class="asset-meta-highlight card-score-slot">${scoreStr}</span> <span class="card-thresh-slot" style="color: #8291A5; font-size: 10px;">/ ${threshStr}</span> · Angle: <span class="asset-meta-highlight card-angle-slot">${angleStr}</span>
             </span>
             <div class="debouncer-dots-group" title="3-of-5 Debouncer Sliding Window">
               ${dotsHtml}
@@ -1326,13 +1334,16 @@
         }
 
         const faultSlot = card.querySelector(".card-fault-slot");
-        if (faultSlot && faultSlot.textContent !== m.fault) {
-          faultSlot.textContent = m.fault;
-          faultSlot.style.color = m.fault === "NORMAL" ? "inherit" : "var(--status-alarm)";
+        if (faultSlot && faultSlot.textContent !== faultLabel) {
+          faultSlot.textContent = faultLabel;
+          faultSlot.style.color = faultColor;
         }
 
         const scoreSlot = card.querySelector(".card-score-slot");
         if (scoreSlot && scoreSlot.textContent !== scoreStr) scoreSlot.textContent = scoreStr;
+
+        const threshSlot = card.querySelector(".card-thresh-slot");
+        if (threshSlot && threshSlot.textContent !== `/ ${threshStr}`) threshSlot.textContent = `/ ${threshStr}`;
 
         const angleSlot = card.querySelector(".card-angle-slot");
         if (angleSlot && angleSlot.textContent !== angleStr) angleSlot.textContent = angleStr;

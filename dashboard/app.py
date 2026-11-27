@@ -15,13 +15,16 @@ import numpy as np
 BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "events.db"
 MODELS_DIR = BASE_DIR / "models"
+RAW_DATA_DIR = BASE_DIR / "data" / "raw"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-# Re-use existing core modules without breaking src
+# Re-use existing core modules & hardware controller
+from dashboard.hardware import RPiHardwareController
 from src.alerts import AlertController
-from src.diagnostics import Debouncer, analyze_audio
+from src.diagnostics import Debouncer, analyze_audio, calibrate_threshold
 from src.doa import delay_and_sum, estimate_doa
+from src.features import load_wav
 from src.monitor import init_db, log_event
 
 logger = logging.getLogger("machine_whisperer_dashboard")
@@ -41,15 +44,17 @@ state_lock = threading.Lock()
 stop_event = threading.Event()
 
 current_mode = "demo"  # default to demo so dashboard is immediately interactive
-active_channels = 1
+active_channels = 2    # default to 2-channel stereo for dual INMP441 I2S mics
 sample_rate = 16000
 clip_seconds = 2.0
 latest_doa: float | None = None
 latest_spectrum: list[float] = [0.0] * 32
 
-alerts = AlertController()
+# Raspberry Pi 4 Hardware Controller (auto-mocks on Windows)
+hardware = RPiHardwareController()
+alerts = hardware  # backward-compatible alias
 
-# Known / sensible default angles for models if not present in bundle
+# Default machine angles if not embedded in model bundle
 DEFAULT_ANGLES = {
     "fan_id_00": -45.0,
     "test_room": -30.0,
@@ -90,6 +95,7 @@ def discover_and_load_models():
                     "fault": "NORMAL",
                     "score": round(threshold - 0.35, 4),
                     "is_abnormal": False,
+                    "is_voice": False,
                     "alarm": False,
                     "demo_fault": "normal",
                     "live_doa": angle,
@@ -135,37 +141,35 @@ def compute_spectrum_bins(audio_1d: np.ndarray, num_bins: int = 32) -> list[floa
 
 def generate_simulated_spectrum(active_fault: str | None = None) -> list[float]:
     """Generate realistic fluctuating 32-bin industrial acoustic spectrum."""
-    # Base realistic industrial noise curve: higher at low freqs, smoothly decaying
     freq_decay = np.linspace(0.68, 0.12, 32)
-    # Add gentle mechanical rumble at 50/100 Hz (bins 1-4)
     rumble = np.array([0.15, 0.22, 0.18, 0.12] + [0.0] * 28)
-    # Baseline with slight random jitter
     jitter = np.random.uniform(-0.025, 0.025, size=32)
     spectrum = freq_decay + rumble + jitter
 
     # Fault-specific spectral signatures
     if active_fault == "imbalance":
-        # 1x rotational harmonic peak in low frequencies (bins 2-4)
         spectrum[2] += 0.38
         spectrum[3] += 0.32
     elif active_fault == "misalignment":
-        # 2x and 3x rotational harmonics (bins 4, 6, 8)
         spectrum[4] += 0.32
         spectrum[6] += 0.28
         spectrum[8] += 0.22
     elif active_fault == "bearing_wear":
-        # High-frequency ultrasonic/acoustic hash (bins 20-30, ~4-12 kHz)
         for b in range(20, 31):
             spectrum[b] += np.random.uniform(0.20, 0.42)
     elif active_fault == "cavitation":
-        # Broad mid-to-high frequency turbulent cavitation roar (bins 12-28)
         spectrum[12:28] += np.random.uniform(0.18, 0.32, size=16)
+    elif active_fault == "voice_ignored":
+        # Speech formants in vowel/voice bands (300Hz, 800Hz, 2.5kHz)
+        spectrum[6] += 0.28
+        spectrum[11] += 0.34
+        spectrum[19] += 0.24
 
     return [float(np.clip(val, 0.03, 1.0)) for val in spectrum]
 
 
 def run_live_tick():
-    """Acquire 2-second clip from physical microphone and evaluate all machines."""
+    """Acquire 2-second clip from dual I2S microphones and evaluate all machines."""
     global latest_doa, latest_spectrum, active_channels
     import sounddevice as sd
 
@@ -195,6 +199,9 @@ def run_live_tick():
         latest_doa = dominant_angle
         latest_spectrum = spectrum_bins
 
+        any_abnormal = False
+        any_voice = False
+
         for m in machines:
             try:
                 sig = (
@@ -204,21 +211,152 @@ def run_live_tick():
                 )
                 res = analyze_audio(sig, sample_rate, m["bundle"])
 
-                alarm = m["debouncer"].update(res["is_abnormal"])
+                is_voice = bool(res.get("is_voice", False)) or (res.get("fault") == "voice_ignored")
 
-                m["health"] = int(res["health"])
-                m["fault"] = str(res["fault"]).upper()
-                m["score"] = float(res["score"])
-                m["is_abnormal"] = bool(res["is_abnormal"])
-                m["alarm"] = bool(alarm)
-                m["live_doa"] = dominant_angle if dominant_angle is not None else m["angle"]
+                if is_voice:
+                    # Speech rejection: Prevent false positive alarms!
+                    m["is_voice"] = True
+                    m["is_abnormal"] = False
+                    m["health"] = 100
+                    m["fault"] = "VOICE_IGNORED"
+                    m["score"] = 0.0
+                    alarm = m["debouncer"].update(False)
+                    m["alarm"] = bool(alarm)
+                    m["live_doa"] = dominant_angle if dominant_angle is not None else m["angle"]
+                    any_voice = True
 
-                # Trigger alert controller only on alarm transition
-                if alarm != m["last_alarm"]:
-                    alerts.set_alarm(m["name"], alarm)
-                    m["last_alarm"] = alarm
+                    # Log speech filtered reading in SQLite
+                    log_event(
+                        machine=m["name"],
+                        health=100,
+                        fault="VOICE_IGNORED",
+                        score=0.0,
+                        alarm=False,
+                        angle_deg=m["live_doa"],
+                        db_path=DB_PATH,
+                    )
+                else:
+                    m["is_voice"] = False
+                    is_abnormal = bool(res["is_abnormal"])
+                    alarm = m["debouncer"].update(is_abnormal)
 
-                # Log active alarm
+                    m["health"] = int(res["health"])
+                    m["fault"] = str(res["fault"]).upper()
+                    m["score"] = float(res["score"])
+                    m["is_abnormal"] = is_abnormal
+                    m["alarm"] = bool(alarm)
+                    m["live_doa"] = dominant_angle if dominant_angle is not None else m["angle"]
+
+                    if is_abnormal or alarm:
+                        any_abnormal = True
+
+                    if alarm != m["last_alarm"]:
+                        m["last_alarm"] = alarm
+                        if alarm:
+                            log_event(
+                                machine=m["name"],
+                                health=m["health"],
+                                fault=m["fault"],
+                                score=m["score"],
+                                alarm=True,
+                                angle_deg=m["live_doa"],
+                                db_path=DB_PATH,
+                            )
+            except Exception as e:
+                logger.error(f"Inference error on machine {m['name']}: {e}")
+
+        # Drive Raspberry Pi status LEDs & Active-Low Buzzer
+        hardware.set_state(is_abnormal=any_abnormal, is_voice=(any_voice and not any_abnormal))
+
+
+def run_demo_tick():
+    """Generate simulated realistic industrial telemetry for all machines."""
+    global latest_doa, latest_spectrum
+
+    time.sleep(1.0)
+
+    active_fault_seen = None
+    any_abnormal = False
+    any_voice = False
+
+    with state_lock:
+        for m in machines:
+            target_fault = m.get("demo_fault", "normal")
+            thresh = m["threshold"]
+
+            if target_fault == "normal":
+                is_abnormal = False
+                is_voice = False
+                health = int(np.clip(np.random.normal(96.5, 1.2), 91, 100))
+                score = float(thresh - np.random.uniform(0.28, 0.42))
+                fault = "NORMAL"
+                doa = float(m["angle"] + np.random.normal(0, 0.4))
+            elif target_fault == "voice_ignored":
+                # Speech rejection filter simulated
+                is_abnormal = False
+                is_voice = True
+                health = 100
+                score = 0.0
+                fault = "VOICE_IGNORED"
+                doa = float(m["angle"] + np.random.normal(0, 0.4))
+                active_fault_seen = "voice_ignored"
+                any_voice = True
+            elif target_fault == "imbalance":
+                is_abnormal = True
+                is_voice = False
+                health = int(np.clip(np.random.normal(38.0, 2.5), 18, 52))
+                score = float(thresh + np.random.uniform(1.8, 2.5))
+                fault = "IMBALANCE"
+                doa = float(m["angle"] + np.random.normal(0, 0.6))
+                active_fault_seen = "imbalance"
+            elif target_fault == "misalignment":
+                is_abnormal = True
+                is_voice = False
+                health = int(np.clip(np.random.normal(42.0, 2.8), 22, 56))
+                score = float(thresh + np.random.uniform(1.4, 2.1))
+                fault = "MISALIGNMENT"
+                doa = float(m["angle"] + np.random.normal(0, 0.6))
+                active_fault_seen = "misalignment"
+            elif target_fault == "bearing_wear":
+                is_abnormal = True
+                is_voice = False
+                health = int(np.clip(np.random.normal(26.0, 3.2), 12, 44))
+                score = float(thresh + np.random.uniform(2.6, 3.8))
+                fault = "BEARING_WEAR"
+                doa = float(m["angle"] + np.random.normal(0, 0.6))
+                active_fault_seen = "bearing_wear"
+            elif target_fault == "cavitation":
+                is_abnormal = True
+                is_voice = False
+                health = int(np.clip(np.random.normal(31.0, 3.0), 16, 48))
+                score = float(thresh + np.random.uniform(2.2, 3.2))
+                fault = "CAVITATION"
+                doa = float(m["angle"] + np.random.normal(0, 0.6))
+                active_fault_seen = "cavitation"
+            else:
+                is_abnormal = False
+                is_voice = False
+                health = 95
+                score = thresh - 0.3
+                fault = "NORMAL"
+                doa = m["angle"]
+
+            if is_abnormal:
+                any_abnormal = True
+
+            alarm = m["debouncer"].update(is_abnormal)
+
+            m["health"] = health
+            m["fault"] = fault
+            m["score"] = round(score, 4)
+            m["is_abnormal"] = is_abnormal
+            m["is_voice"] = is_voice
+            m["alarm"] = bool(alarm)
+            m["live_doa"] = round(doa, 1)
+
+            # Log active alarms or speech filtering
+            if alarm != m["last_alarm"]:
+                m["last_alarm"] = alarm
                 if alarm:
                     log_event(
                         machine=m["name"],
@@ -229,93 +367,26 @@ def run_live_tick():
                         angle_deg=m["live_doa"],
                         db_path=DB_PATH,
                     )
-            except Exception as e:
-                logger.error(f"Inference error on machine {m['name']}: {e}")
-
-
-def run_demo_tick():
-    """Generate simulated realistic industrial telemetry for all machines."""
-    global latest_doa, latest_spectrum
-
-    time.sleep(1.0)
-
-    active_fault_seen = None
-    with state_lock:
-        for m in machines:
-            target_fault = m.get("demo_fault", "normal")
-            thresh = m["threshold"]
-
-            if target_fault == "normal":
-                is_abnormal = False
-                health = int(np.clip(np.random.normal(96.5, 1.2), 91, 100))
-                score = float(thresh - np.random.uniform(0.28, 0.42))
-                fault = "NORMAL"
-                doa = float(m["angle"] + np.random.normal(0, 0.4))
-            elif target_fault == "imbalance":
-                is_abnormal = True
-                health = int(np.clip(np.random.normal(38.0, 2.5), 18, 52))
-                score = float(thresh + np.random.uniform(1.8, 2.5))
-                fault = "IMBALANCE"
-                doa = float(m["angle"] + np.random.normal(0, 0.6))
-                active_fault_seen = "imbalance"
-            elif target_fault == "misalignment":
-                is_abnormal = True
-                health = int(np.clip(np.random.normal(42.0, 2.8), 22, 56))
-                score = float(thresh + np.random.uniform(1.4, 2.1))
-                fault = "MISALIGNMENT"
-                doa = float(m["angle"] + np.random.normal(0, 0.6))
-                active_fault_seen = "misalignment"
-            elif target_fault == "bearing_wear":
-                is_abnormal = True
-                health = int(np.clip(np.random.normal(26.0, 3.2), 12, 44))
-                score = float(thresh + np.random.uniform(2.6, 3.8))
-                fault = "BEARING_WEAR"
-                doa = float(m["angle"] + np.random.normal(0, 0.6))
-                active_fault_seen = "bearing_wear"
-            elif target_fault == "cavitation":
-                is_abnormal = True
-                health = int(np.clip(np.random.normal(31.0, 3.0), 16, 48))
-                score = float(thresh + np.random.uniform(2.2, 3.2))
-                fault = "CAVITATION"
-                doa = float(m["angle"] + np.random.normal(0, 0.6))
-                active_fault_seen = "cavitation"
-            else:
-                is_abnormal = False
-                health = 95
-                score = thresh - 0.3
-                fault = "NORMAL"
-                doa = m["angle"]
-
-            alarm = m["debouncer"].update(is_abnormal)
-
-            m["health"] = health
-            m["fault"] = fault
-            m["score"] = round(score, 4)
-            m["is_abnormal"] = is_abnormal
-            m["alarm"] = bool(alarm)
-            m["live_doa"] = round(doa, 1)
-
-            # Trigger alert controller only on alarm transition
-            if alarm != m["last_alarm"]:
-                alerts.set_alarm(m["name"], alarm)
-                m["last_alarm"] = alarm
-
-            # Log active alarms
-            if alarm:
+            elif is_voice and m.get("demo_fault_logged") != "voice_ignored":
+                m["demo_fault_logged"] = "voice_ignored"
                 log_event(
                     machine=m["name"],
-                    health=m["health"],
-                    fault=m["fault"],
-                    score=m["score"],
-                    alarm=True,
+                    health=100,
+                    fault="VOICE_IGNORED",
+                    score=0.0,
+                    alarm=False,
                     angle_deg=m["live_doa"],
                     db_path=DB_PATH,
                 )
+            elif not is_voice:
+                m["demo_fault_logged"] = None
+
+        # Drive Raspberry Pi status LEDs & Active-Low Buzzer
+        hardware.set_state(is_abnormal=any_abnormal, is_voice=(any_voice and not any_abnormal))
 
         # Update global spectrum and dominant DOA
         latest_spectrum = generate_simulated_spectrum(active_fault_seen)
 
-        # Find first machine in alarm or abnormal for directional needle
         alarmed_machines = [m for m in machines if m["alarm"] or m["is_abnormal"]]
         if alarmed_machines:
             latest_doa = alarmed_machines[0]["live_doa"]
@@ -348,11 +419,10 @@ def index():
 
 @app.route("/api/status", methods=["GET"])
 def get_status():
-    """Returns current telemetry status, machines, spectrum, and DOA."""
+    """Returns current telemetry status, machines, hardware pinout, spectrum, and DOA."""
     with state_lock:
         machine_status = []
         for m in machines:
-            # 5-segment debouncer history
             raw_hist = list(m["debouncer"].history)
             padded_hist = [False] * (5 - len(raw_hist)) + [bool(x) for x in raw_hist]
 
@@ -366,6 +436,7 @@ def get_status():
                     "score": m["score"],
                     "threshold": m["threshold"],
                     "is_abnormal": m["is_abnormal"],
+                    "is_voice": m.get("is_voice", False),
                     "alarm": m["alarm"],
                     "debouncer_history": padded_hist,
                     "live_doa": m.get("live_doa"),
@@ -380,13 +451,14 @@ def get_status():
             "live_doa": latest_doa,
             "spectrum": latest_spectrum,
             "machines": machine_status,
+            "hardware": hardware.get_status(),
         }
     return jsonify(response)
 
 
 @app.route("/api/events", methods=["GET"])
 def get_events():
-    """Return 25 most recent alarm rows from data/events.db (newest first)."""
+    """Return 25 most recent alarm and speech rejection rows from SQLite."""
     init_db(DB_PATH)
     try:
         with sqlite3.connect(DB_PATH) as conn:
@@ -407,7 +479,7 @@ def get_events():
 
 @app.route("/api/mode", methods=["POST"])
 def set_mode():
-    """Toggle or set mode between 'live' and 'demo'."""
+    """Toggle or set mode between 'live' and 'demo', and channels between 1 and 2."""
     global current_mode, active_channels
     data = request.get_json(silent=True) or {}
     req_mode = data.get("mode")
@@ -427,14 +499,34 @@ def set_mode():
 
 @app.route("/api/demo/trigger", methods=["POST"])
 def trigger_demo_fault():
-    """Inject a simulated fault into a specific machine."""
+    """Inject a simulated fault (or voice rejection) into a specific machine."""
     data = request.get_json(silent=True) or {}
-    machine_id = data.get("machine")
+
+    # Support global reset
+    if data.get("reset"):
+        with state_lock:
+            for m in machines:
+                m["demo_fault"] = "normal"
+            hardware.set_state(is_abnormal=False, is_voice=False)
+        logger.info("Reset all machines to normal.")
+        return jsonify({"status": "ok", "message": "All machines reset to normal"})
+
+    machine_id = data.get("machine") or data.get("machine_id")
     fault = data.get("fault", "normal").lower()
 
-    valid_faults = {"imbalance", "misalignment", "bearing_wear", "cavitation", "normal"}
+    valid_faults = {
+        "imbalance",
+        "misalignment",
+        "bearing_wear",
+        "cavitation",
+        "normal",
+        "voice_ignored",
+    }
     if fault not in valid_faults:
-        return jsonify({"status": "error", "message": f"Invalid fault '{fault}'. Valid: {list(valid_faults)}"}), 400
+        return (
+            jsonify({"status": "error", "message": f"Invalid fault '{fault}'. Valid: {list(valid_faults)}"}),
+            400,
+        )
 
     with state_lock:
         matched = False
@@ -449,6 +541,164 @@ def trigger_demo_fault():
             return jsonify({"status": "error", "message": f"Machine '{machine_id}' not found"}), 404
 
     return jsonify({"status": "ok", "machine": machine_id, "fault": fault})
+
+
+@app.route("/api/audio/files", methods=["GET"])
+def get_audio_files():
+    """Return available test WAV files in data/ and data/raw/."""
+    files = []
+    search_dirs = [RAW_DATA_DIR, BASE_DIR / "data"]
+    seen = set()
+
+    for sdir in search_dirs:
+        if sdir.exists():
+            for f in sorted(sdir.glob("*.wav")):
+                if f.name not in seen:
+                    seen.add(f.name)
+                    is_speech = "test" in f.name.lower() or "voice" in f.name.lower()
+                    files.append(
+                        {
+                            "name": f.name,
+                            "path": str(f.relative_to(BASE_DIR)).replace("\\", "/"),
+                            "size_kb": round(f.stat().st_size / 1024, 1),
+                            "is_speech": is_speech,
+                        }
+                    )
+    return jsonify({"status": "ok", "files": files})
+
+
+@app.route("/api/audio/test-file", methods=["POST"])
+def test_audio_file():
+    """Load a WAV audio file, analyze with LOF and speech filter, update machine & GPIO."""
+    data = request.get_json(silent=True) or {}
+    file_path_rel = data.get("file_path", "data/raw/test.wav")
+    machine_id = data.get("machine_id", "fan_id_00")
+
+    full_path = BASE_DIR / file_path_rel
+    if not full_path.exists():
+        return jsonify({"status": "error", "message": f"File not found: {file_path_rel}"}), 404
+
+    target_machine = next((m for m in machines if m["id"] == machine_id or m["name"] == machine_id), None)
+    if not target_machine:
+        return jsonify({"status": "error", "message": f"Machine '{machine_id}' not found"}), 404
+
+    try:
+        y, sr = load_wav(str(full_path))
+        clip_len = min(len(y), int(sr * clip_seconds))
+        chunk = y[:clip_len]
+
+        res = analyze_audio(chunk, sr=sr, bundle=target_machine["bundle"])
+        is_voice = bool(res.get("is_voice", False)) or (res.get("fault") == "voice_ignored")
+
+        with state_lock:
+            if is_voice:
+                target_machine["is_voice"] = True
+                target_machine["is_abnormal"] = False
+                target_machine["health"] = 100
+                target_machine["fault"] = "VOICE_IGNORED"
+                target_machine["score"] = 0.0
+                target_machine["alarm"] = False
+                target_machine["debouncer"].update(False)
+                hardware.set_state(is_abnormal=False, is_voice=True)
+            else:
+                target_machine["is_voice"] = False
+                target_machine["is_abnormal"] = bool(res["is_abnormal"])
+                target_machine["health"] = int(res["health"])
+                target_machine["fault"] = str(res["fault"]).upper()
+                target_machine["score"] = round(float(res["score"]), 4)
+                target_machine["alarm"] = target_machine["debouncer"].update(target_machine["is_abnormal"])
+                hardware.set_state(is_abnormal=target_machine["is_abnormal"])
+
+            # Log event into SQLite
+            log_event(
+                machine=target_machine["name"],
+                health=target_machine["health"],
+                fault=target_machine["fault"],
+                score=target_machine["score"],
+                alarm=target_machine["alarm"],
+                angle_deg=target_machine["angle"],
+                db_path=DB_PATH,
+            )
+
+        return jsonify(
+            {
+                "status": "ok",
+                "file": file_path_rel,
+                "machine": target_machine["name"],
+                "result": {
+                    "score": target_machine["score"],
+                    "threshold": target_machine["threshold"],
+                    "health": target_machine["health"],
+                    "fault": target_machine["fault"],
+                    "is_abnormal": target_machine["is_abnormal"],
+                    "is_voice": target_machine["is_voice"],
+                    "alarm": target_machine["alarm"],
+                },
+                "hardware": hardware.get_status(),
+            }
+        )
+    except Exception as e:
+        logger.error(f"Error testing audio file {file_path_rel}: {e}", exc_info=True)
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/api/calibrate", methods=["POST"])
+def calibrate_machine_threshold():
+    """Calibrate or manually update the LOF anomaly threshold for a machine model."""
+    data = request.get_json(silent=True) or {}
+    machine_id = data.get("machine_id", "fan_id_00")
+    new_thresh = data.get("threshold")
+    auto_calibrate = data.get("auto", False)
+
+    target_machine = next((m for m in machines if m["id"] == machine_id or m["name"] == machine_id), None)
+    if not target_machine:
+        return jsonify({"status": "error", "message": f"Machine not found: {machine_id}"}), 404
+
+    bundle = target_machine["bundle"]
+    model_file = BASE_DIR / target_machine["path"]
+
+    try:
+        if auto_calibrate:
+            # Calibrate threshold against normal and damaged clips
+            normal_wav = RAW_DATA_DIR / "normal_sample.wav"
+            abnormal_wav = RAW_DATA_DIR / "bearing_wear_sample.wav"
+
+            normal_list = []
+            abnormal_list = []
+            if normal_wav.exists():
+                y, sr = load_wav(str(normal_wav))
+                normal_list.append((y, sr))
+            if abnormal_wav.exists():
+                y, sr = load_wav(str(abnormal_wav))
+                abnormal_list.append((y, sr))
+
+            calculated_thresh = calibrate_threshold(normal_list, abnormal_list, bundle)
+            bundle["threshold"] = calculated_thresh
+            final_thresh = calculated_thresh
+        else:
+            if new_thresh is None:
+                return jsonify({"status": "error", "message": "Threshold value required"}), 400
+            final_thresh = float(new_thresh)
+            bundle["threshold"] = final_thresh
+
+        # Save back to model joblib bundle
+        joblib.dump(bundle, model_file)
+
+        with state_lock:
+            target_machine["threshold"] = round(final_thresh, 4)
+
+        logger.info(f"Calibrated threshold for {target_machine['name']}: {final_thresh:.4f}")
+        return jsonify(
+            {
+                "status": "ok",
+                "machine": target_machine["name"],
+                "threshold": round(final_thresh, 4),
+                "message": f"Threshold successfully updated to {final_thresh:.4f}",
+            }
+        )
+    except Exception as e:
+        logger.error(f"Error calibrating threshold: {e}", exc_info=True)
+        return jsonify({"status": "error", "message": str(e)}), 500
 
 
 @app.route("/api/events/clear", methods=["POST"])
@@ -484,4 +734,4 @@ if __name__ == "__main__":
         app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
     finally:
         stop_event.set()
-        alerts.cleanup()
+        hardware.cleanup()

@@ -96,6 +96,32 @@
 
       <!-- Bottom System Status & Mode Toggle Footer -->
       <div class="sidebar-footer">
+        <!-- Raspberry Pi 4 Hardware Pinout Status Block -->
+        <div class="sidebar-hardware-block" id="sidebar-hardware-block">
+          <div class="hw-block-header">
+            <span class="hw-block-title">RPi 4 Actuators</span>
+            <span class="hw-platform-tag" id="hw-platform-tag">Safe Mock</span>
+          </div>
+          <div class="hw-pins-grid">
+            <div class="hw-pin-pill pin-pill-green active" id="pin-pill-green" title="Green LED (BCM 5 / Pin 29) - Nominal Operation">
+              <span class="hw-pin-dot dot-ok"></span>
+              <span class="hw-pin-name">BCM 5 (OK)</span>
+            </div>
+            <div class="hw-pin-pill pin-pill-red" id="pin-pill-red" title="Red LED (BCM 6 / Pin 31) - Anomaly / Fault Alert">
+              <span class="hw-pin-dot dot-alarm"></span>
+              <span class="hw-pin-name">BCM 6 (ALARM)</span>
+            </div>
+            <div class="hw-pin-pill pin-pill-buzzer" id="pin-pill-buzzer" title="Buzzer (BCM 22 / Pin 15, Active-Low) - Alarm Buzzer">
+              <span class="hw-pin-dot dot-buzzer"></span>
+              <span class="hw-pin-name">BCM 22 (BUZZ)</span>
+            </div>
+            <div class="hw-pin-pill pin-pill-i2s active" id="pin-pill-i2s" title="Dual INMP441 I2S Stereo Mics (BCM 18/19/20, 3.3V)">
+              <span class="hw-pin-dot dot-cyan"></span>
+              <span class="hw-pin-name">I2S 3.3V</span>
+            </div>
+          </div>
+        </div>
+
         <div class="footer-status-indicator">
           <span class="status-dot dot-demo" id="sidebar-status-dot"></span>
           <span class="status-text" id="sidebar-status-text">Demo Mode · 16 kHz</span>
@@ -154,6 +180,7 @@
                     <button class="fault-pick-btn" data-fault="misalignment" type="button">Misalignment (2x/3x Harmonics)</button>
                     <button class="fault-pick-btn" data-fault="bearing_wear" type="button">Bearing Wear (4–12 kHz)</button>
                     <button class="fault-pick-btn" data-fault="cavitation" type="button">Cavitation (Broadband Roar)</button>
+                    <button class="fault-pick-btn" data-fault="voice_ignored" type="button">Speech / Voice (Filter Rejection)</button>
                   </div>
                 </div>
                 <div class="popover-row" id="popover-timer-row" style="display: none;">
@@ -615,6 +642,7 @@
                 <option value="MISALIGNMENT">Misalignment</option>
                 <option value="BEARING_WEAR">Bearing Wear</option>
                 <option value="CAVITATION">Cavitation</option>
+                <option value="VOICE_IGNORED">Speech Filtered</option>
               </select>
             </div>
 
@@ -768,42 +796,93 @@
               </div>
             </div>
 
-            <!-- Raspberry Pi Alert Pinout Interface -->
+            <!-- Raspberry Pi 4 Hardware Pinout Interface -->
             <div class="glass-card settings-card">
               <div class="card-header">
                 <div>
-                  <h3 class="card-title">Hardware Alert Interface (GPIO)</h3>
-                  <span class="card-subtitle">Physical actuators on Raspberry Pi / Mocked on Windows</span>
+                  <h3 class="card-title">Hardware Alert Interface (Raspberry Pi 4 GPIO)</h3>
+                  <span class="card-subtitle">Real physical actuators on Pi 4 / Safe mock fallback on Windows</span>
                 </div>
+                <span class="settings-badge" id="settings-hw-platform">Windows / Safe Fallback</span>
               </div>
               <div class="settings-content">
                 <div class="settings-row">
                   <div class="settings-info">
                     <span class="settings-param">Green Status LED</span>
-                    <span class="settings-desc">Illuminates during nominal fleet acoustic health</span>
+                    <span class="settings-desc">Nominal operation status indicator (BCM 5 / Physical Pin 29)</span>
                   </div>
-                  <span class="settings-badge pin-green">GPIO PIN 17</span>
+                  <span class="settings-badge pin-green" id="settings-green-state">GPIO BCM 5 · ON</span>
                 </div>
                 <div class="settings-row">
                   <div class="settings-info">
                     <span class="settings-param">Red Alarm LED</span>
-                    <span class="settings-desc">Flashes when debounced alarm condition triggers</span>
+                    <span class="settings-desc">Active anomaly / fault alert indicator (BCM 6 / Physical Pin 31)</span>
                   </div>
-                  <span class="settings-badge pin-red">GPIO PIN 27</span>
+                  <span class="settings-badge pin-red" id="settings-red-state">GPIO BCM 6 · OFF</span>
                 </div>
                 <div class="settings-row">
                   <div class="settings-info">
-                    <span class="settings-param">Piezo Buzzer</span>
-                    <span class="settings-desc">Acoustic alert beacon for active machine failure</span>
+                    <span class="settings-param">Active-Low Piezo Buzzer</span>
+                    <span class="settings-desc">Audible alarm tone beacon (BCM 22 / Physical Pin 15, active_high=False)</span>
                   </div>
-                  <span class="settings-badge pin-coral">GPIO PIN 22</span>
+                  <span class="settings-badge pin-coral" id="settings-buzzer-state">GPIO BCM 22 · OFF</span>
                 </div>
                 <div class="settings-row">
                   <div class="settings-info">
-                    <span class="settings-param">Current Platform Driver</span>
-                    <span class="settings-desc">Hardware detection runtime</span>
+                    <span class="settings-param">Dual INMP441 I2S Microphones</span>
+                    <span class="settings-desc">Stereo capture on BCM 18 (BCLK), BCM 19 (LRCLK/WS), BCM 20 (DOUT/SD)</span>
                   </div>
-                  <span class="settings-badge">Windows Subsystem (Mock AlertController)</span>
+                  <span class="settings-badge pin-cyan">3.3V Rail (Pins 1 &amp; 17)</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- WAV Audio Diagnostics & Anomaly Threshold Calibration -->
+            <div class="glass-card settings-card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Acoustic Audio Testing &amp; Threshold Calibration</h3>
+                  <span class="card-subtitle">Test speech filter &amp; fault audio (.wav) or tune LOF baseline threshold</span>
+                </div>
+              </div>
+              <div class="settings-content">
+                <div class="settings-row">
+                  <div class="settings-info">
+                    <span class="settings-param">Test Audio File (.wav)</span>
+                    <span class="settings-desc">Execute diagnostics and verify speech filter or fault classification</span>
+                  </div>
+                  <div class="settings-action-group">
+                    <select id="audio-file-select" class="table-filter-select">
+                      <option value="data/raw/test.wav">test.wav (Speech Filtered)</option>
+                      <option value="data/raw/normal_sample.wav">normal_sample.wav (Baseline)</option>
+                      <option value="data/raw/bearing_wear_sample.wav">bearing_wear_sample.wav (Bearing Wear)</option>
+                      <option value="data/raw/misalignment_sample.wav">misalignment_sample.wav (Misalignment)</option>
+                      <option value="data/raw/imbalance_sample.wav">imbalance_sample.wav (Imbalance)</option>
+                      <option value="data/raw/cavitation_sample.wav">cavitation_sample.wav (Cavitation)</option>
+                    </select>
+                    <button id="btn-run-file-test" class="btn-primary-action btn-sm" type="button">Run Test</button>
+                  </div>
+                </div>
+                <div class="settings-row" id="test-audio-result-row" style="display: none;">
+                  <div class="settings-info">
+                    <span class="settings-param">Last File Test Diagnosis</span>
+                    <span class="settings-desc" id="test-file-result-desc">--</span>
+                  </div>
+                  <span class="settings-badge" id="test-file-result-badge">--</span>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-info">
+                    <span class="settings-param">Calibrate LOF Threshold</span>
+                    <span class="settings-desc">Tune decision boundary against normal baseline and damaged samples</span>
+                  </div>
+                  <div class="settings-action-group">
+                    <select id="calibrate-machine-select" class="table-filter-select">
+                      <!-- Populated dynamically -->
+                    </select>
+                    <input type="number" step="0.01" id="input-calibrate-threshold" class="settings-input" placeholder="-0.16">
+                    <button id="btn-save-threshold" class="btn-primary-action btn-sm" type="button">Set</button>
+                    <button id="btn-auto-calibrate" class="btn-secondary-action btn-sm" type="button">Auto-Calibrate</button>
+                  </div>
                 </div>
               </div>
             </div>
