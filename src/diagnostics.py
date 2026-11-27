@@ -1,4 +1,6 @@
 from collections import deque
+from pathlib import Path
+import joblib
 import numpy as np
 
 from src.features import array_to_features, is_speech_like
@@ -40,6 +42,67 @@ class Debouncer:
     def update(self, is_abnormal: bool) -> bool:
         self.history.append(1 if is_abnormal else 0)
         return sum(self.history) >= self.trigger
+
+
+def score_clip_array(y: np.ndarray, sr: int, bundle: dict) -> float | None:
+    """Return anomaly score for a non-speech clip, or None if speech or too short."""
+    if is_speech_like(y, sr=sr):
+        return None
+
+    feats = array_to_features(y, sr=sr, ignore_speech=True)
+    if len(feats) == 0:
+        return None
+
+    log_cols = bundle["log_cols"]
+    X_log = feats.copy()
+    X_log[:, log_cols] = np.log(np.maximum(X_log[:, log_cols], 0.0) + 1e-12)
+
+    clip_vec = np.hstack([X_log.mean(axis=0), X_log.std(axis=0)]).reshape(1, -1)
+    clip_s = bundle["scaler"].transform(clip_vec)
+    return float(-bundle["model"].decision_function(clip_s)[0])
+
+
+def calibrate_threshold(
+    normal_audio_list: list[tuple[np.ndarray, int]],
+    abnormal_audio_list: list[tuple[np.ndarray, int]],
+    bundle: dict,
+    fallback_threshold: float = 2.0,
+) -> float:
+    """Compute a threshold separating normal scores from abnormal/damaged scores."""
+    normal_scores = [
+        s for y, sr in normal_audio_list if (s := score_clip_array(y, sr, bundle)) is not None
+    ]
+    abnormal_scores = [
+        s for y, sr in abnormal_audio_list if (s := score_clip_array(y, sr, bundle)) is not None
+    ]
+
+    if normal_scores and abnormal_scores:
+        max_norm = max(normal_scores)
+        min_abn = min(abnormal_scores)
+        if min_abn > max_norm:
+            return float(0.5 * (max_norm + min_abn))
+        return float(np.percentile(normal_scores, 95) + 0.5)
+    if normal_scores:
+        return float(np.percentile(normal_scores, 95) + 0.5)
+    if abnormal_scores:
+        return float(max(0.5, min(abnormal_scores) * 0.75))
+    return float(fallback_threshold)
+
+
+def save_calibrated_threshold(
+    model_path: str,
+    normal_audio_list: list[tuple[np.ndarray, int]],
+    abnormal_audio_list: list[tuple[np.ndarray, int]],
+    out_path: str | None = None,
+) -> dict:
+    """Load a model bundle, calibrate threshold against normal & damaged clips, and save."""
+    bundle = joblib.load(model_path)
+    new_thresh = calibrate_threshold(normal_audio_list, abnormal_audio_list, bundle)
+    bundle["threshold"] = new_thresh
+    target = Path(out_path) if out_path else Path(model_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, target)
+    return bundle
 
 
 def analyze_audio(y: np.ndarray, sr: int, bundle: dict) -> dict:
