@@ -57,6 +57,46 @@ def _harmonic_amp(mag: np.ndarray, freqs: np.ndarray, target_hz: float, tol_hz: 
     return float(np.max(mag[mask]))
 
 
+def is_speech_like(
+    w: np.ndarray,
+    sr: int,
+    modulation_thresh: float = 1.75,
+    speech_ratio_thresh: float = 0.45,
+) -> bool:
+    """Return True if a window shows human-speech syllable modulation and vocal-band energy."""
+    if len(w) < int(0.25 * sr):
+        return False
+
+    # 1. Syllable-scale amplitude modulation (50 ms frames)
+    frame_len = max(1, int(0.05 * sr))
+    n_frames = len(w) // frame_len
+    if n_frames < 5:
+        return False
+
+    frames = w[: n_frames * frame_len].reshape(n_frames, frame_len)
+    f_rms = np.sqrt(np.mean(frames**2, axis=1)) + EPS
+    modulation_cv = float(np.std(f_rms) / np.mean(f_rms))
+
+    # 2. Spectral energy in human speech band (300 - 3400 Hz) and vocal pitch (85 - 350 Hz)
+    windowed = w * np.hanning(len(w))
+    mag = np.abs(np.fft.rfft(windowed)) + EPS
+    freqs = np.fft.rfftfreq(len(w), d=1.0 / sr)
+    power = mag**2
+    total_power = float(np.sum(power)) + EPS
+
+    speech_power = float(np.sum(power[(freqs >= 300.0) & (freqs <= 3400.0)]))
+    speech_ratio = speech_power / total_power
+
+    vocal_mask = (freqs >= 85.0) & (freqs <= 350.0)
+    vocal_peak_hz = float(freqs[vocal_mask][np.argmax(mag[vocal_mask])]) if np.any(vocal_mask) else 0.0
+    in_vocal_pitch = 85.0 <= vocal_peak_hz <= 350.0
+
+    return bool(
+        (modulation_cv > modulation_thresh and speech_ratio > speech_ratio_thresh)
+        or (modulation_cv > (modulation_thresh + 0.5) and in_vocal_pitch)
+    )
+
+
 def extract_features(w: np.ndarray, sr: int) -> np.ndarray:
     """Extract 15 acoustic features from a single 1D audio window."""
     # Time-domain features
@@ -113,16 +153,42 @@ def extract_features(w: np.ndarray, sr: int) -> np.ndarray:
     )
 
 
-def array_to_features(y: np.ndarray, sr: int = 16000) -> np.ndarray:
+def array_to_features(
+    y: np.ndarray,
+    sr: int = 16000,
+    ignore_speech: bool = True,
+    modulation_thresh: float = 1.75,
+    speech_ratio_thresh: float = 0.45,
+) -> np.ndarray:
     """Extract feature matrix (n_windows, 15) from an in-memory 1D audio array."""
     y = highpass(y, sr)
-    feats = [extract_features(w, sr) for w in windows(y, sr)]
+    feats = []
+    for w in windows(y, sr):
+        if ignore_speech and is_speech_like(
+            w,
+            sr=sr,
+            modulation_thresh=modulation_thresh,
+            speech_ratio_thresh=speech_ratio_thresh,
+        ):
+            continue
+        feats.append(extract_features(w, sr))
     if not feats:
         return np.empty((0, 15), dtype=np.float32)
     return np.vstack(feats)
 
 
-def file_to_features(path: str) -> np.ndarray:
+def file_to_features(
+    path: str,
+    ignore_speech: bool = True,
+    modulation_thresh: float = 1.75,
+    speech_ratio_thresh: float = 0.45,
+) -> np.ndarray:
     """Load a WAV file from disk and return its (n_windows, 15) feature matrix."""
     y, sr = load_wav(path)
-    return array_to_features(y, sr)
+    return array_to_features(
+        y,
+        sr=sr,
+        ignore_speech=ignore_speech,
+        modulation_thresh=modulation_thresh,
+        speech_ratio_thresh=speech_ratio_thresh,
+    )
