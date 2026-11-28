@@ -8,14 +8,15 @@ except (ImportError, Exception):
 
 
 class AlertController:
-    """Controls per-machine LEDs and a shared buzzer on Raspberry Pi (auto-mocks on Windows)."""
+    """Controls per-machine LEDs and a shared active-low buzzer on Raspberry Pi (auto-mocks on Windows)."""
 
-    def __init__(self, machine_pins: dict[str, int] | None = None, buzzer_pin: int = 23):
-        # Default BCM pins avoid GPIO 18-20 (reserved for INMP441 I2S mics)
+    def __init__(self, machine_pins: dict[str, int] | None = None, buzzer_pin: int = 22):
+        # Default BCM pins: Machine 1 (fan_id_00) = BCM 6, Machine 2 (pump_id_00) = BCM 27
+        # Active-low Buzzer = BCM 22 (Pin 15)
         self.machine_pins = machine_pins or {
-            "fan_id_00": 17,
+            "fan_id_00": 6,
             "pump_id_00": 27,
-            "motor_a": 17,
+            "motor_a": 6,
             "motor_b": 27,
         }
         self.buzzer_pin = buzzer_pin
@@ -30,8 +31,9 @@ class AlertController:
                     # Reuse existing LED object if two machine aliases share a pin
                     existing = next(l for l in self.leds.values() if l.pin.number == pin)
                     self.leds[name] = existing
-            self.buzzer = Buzzer(self.buzzer_pin)
-            print(f"[GPIO] Initialized on Raspberry Pi (buzzer=GPIO {self.buzzer_pin})")
+            # Active-low buzzer: driving pin LOW sounds the buzzer
+            self.buzzer = Buzzer(self.buzzer_pin, active_high=False)
+            print(f"[GPIO] Initialized on Raspberry Pi (buzzer=GPIO {self.buzzer_pin}, active_high=False)")
         else:
             print("[GPIO] Running in Windows mock mode (no physical pins driven)")
 

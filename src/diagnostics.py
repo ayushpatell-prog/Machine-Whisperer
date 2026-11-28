@@ -1,13 +1,29 @@
 from collections import deque
+from math import gcd
 from pathlib import Path
 import joblib
 import numpy as np
+from scipy.signal import resample_poly
 
 from src.features import array_to_features, is_speech_like
+
+TARGET_SR = 16000
 
 # Feature indices from src/features.py:
 # 0:rms, 1:crest, 2:kurt, 3:flatness, 4:centroid,
 # 5:b1, 6:b2, 7:b3, 8:b4(4-12kHz), 9:h1, 10:h2, 11:h3, 12:h2/h1, 13:h3/h1, 14:env_peak
+
+
+def _ensure_16k(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
+    """Resample audio to 16 kHz if needed so spectral bands match the model bundle."""
+    arr = np.asarray(y, dtype=np.float32).reshape(-1)
+    if arr.size == 0 or sr == TARGET_SR:
+        return arr, sr
+    divisor = gcd(int(sr), TARGET_SR)
+    up = TARGET_SR // divisor
+    down = int(sr) // divisor
+    resampled = resample_poly(arr, up, down).astype(np.float32)
+    return resampled, TARGET_SR
 
 
 def compute_health(score: float, threshold: float) -> int:
@@ -46,10 +62,11 @@ class Debouncer:
 
 def score_clip_array(y: np.ndarray, sr: int, bundle: dict) -> float | None:
     """Return anomaly score for a non-speech clip, or None if speech or too short."""
-    if is_speech_like(y, sr=sr):
+    y_16k, sr_16k = _ensure_16k(y, sr)
+    if len(y_16k) == 0 or is_speech_like(y_16k, sr=sr_16k):
         return None
 
-    feats = array_to_features(y, sr=sr, ignore_speech=True)
+    feats = array_to_features(y_16k, sr=sr_16k, ignore_speech=True)
     if len(feats) == 0:
         return None
 
@@ -108,9 +125,10 @@ def save_calibrated_threshold(
 def analyze_audio(y: np.ndarray, sr: int, bundle: dict) -> dict:
     """Run feature extraction, LOF anomaly scoring, health score, and physics fault typing."""
     threshold = float(bundle["threshold"])
+    y_16k, sr_16k = _ensure_16k(y, sr)
 
     # Block human-speech chunks before anomaly scoring so voices do not trigger alarms
-    if is_speech_like(y, sr=sr):
+    if len(y_16k) > 0 and is_speech_like(y_16k, sr=sr_16k):
         return {
             "score": 0.0,
             "threshold": threshold,
@@ -120,7 +138,7 @@ def analyze_audio(y: np.ndarray, sr: int, bundle: dict) -> dict:
             "fault": "voice_ignored",
         }
 
-    feats = array_to_features(y, sr=sr, ignore_speech=True)
+    feats = array_to_features(y_16k, sr=sr_16k, ignore_speech=True)
     if len(feats) == 0:
         raise ValueError("Audio clip is too short or consisted entirely of filtered speech.")
 

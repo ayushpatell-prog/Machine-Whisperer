@@ -103,22 +103,25 @@
             <span class="hw-platform-tag" id="hw-platform-tag">Safe Mock</span>
           </div>
           <div class="hw-pins-grid">
-            <div class="hw-pin-pill pin-pill-green active" id="pin-pill-green" title="Green LED (BCM 5 / Pin 29) - Nominal Operation">
-              <span class="hw-pin-dot dot-ok"></span>
-              <span class="hw-pin-name">BCM 5 (OK)</span>
+            <div class="hw-pin-pill pin-pill-green active" id="pin-pill-m1" title="Machine 1 (Left / Mic 0): BCM 5 Green (OK) / BCM 6 Red (Fault)">
+              <span class="hw-pin-dot dot-ok" id="pin-dot-m1"></span>
+              <span class="hw-pin-name" id="pin-name-m1">M1 (Mic 0): OK</span>
             </div>
-            <div class="hw-pin-pill pin-pill-red" id="pin-pill-red" title="Red LED (BCM 6 / Pin 31) - Anomaly / Fault Alert">
-              <span class="hw-pin-dot dot-alarm"></span>
-              <span class="hw-pin-name">BCM 6 (ALARM)</span>
+            <div class="hw-pin-pill pin-pill-green active" id="pin-pill-m2" title="Machine 2 (Right / Mic 1): BCM 17 Green (OK) / BCM 27 Red (Fault)">
+              <span class="hw-pin-dot dot-ok" id="pin-dot-m2"></span>
+              <span class="hw-pin-name" id="pin-name-m2">M2 (Mic 1): OK</span>
             </div>
             <div class="hw-pin-pill pin-pill-buzzer" id="pin-pill-buzzer" title="Buzzer (BCM 22 / Pin 15, Active-Low) - Alarm Buzzer">
               <span class="hw-pin-dot dot-buzzer"></span>
-              <span class="hw-pin-name">BCM 22 (BUZZ)</span>
+              <span class="hw-pin-name">BUZZ (BCM 22)</span>
             </div>
-            <div class="hw-pin-pill pin-pill-i2s active" id="pin-pill-i2s" title="Dual INMP441 I2S Stereo Mics (BCM 18/19/20, 3.3V)">
+            <div class="hw-pin-pill pin-pill-i2s active" id="pin-pill-i2s" title="Dual INMP441 I2S Stereo: Mic 0 -> M1, Mic 1 -> M2">
               <span class="hw-pin-dot dot-cyan"></span>
-              <span class="hw-pin-name">I2S 3.3V</span>
+              <span class="hw-pin-name">2-MIC I2S</span>
             </div>
+            <!-- Hidden backward-compatible hooks -->
+            <div id="pin-pill-green" style="display:none;"></div>
+            <div id="pin-pill-red" style="display:none;"></div>
           </div>
         </div>
 
@@ -801,24 +804,24 @@
               <div class="card-header">
                 <div>
                   <h3 class="card-title">Hardware Alert Interface (Raspberry Pi 4 GPIO)</h3>
-                  <span class="card-subtitle">Real physical actuators on Pi 4 / Safe mock fallback on Windows</span>
+                  <span class="card-subtitle">Dual-machine independent indicators on Pi 4 / Safe mock fallback on Windows</span>
                 </div>
                 <span class="settings-badge" id="settings-hw-platform">Windows / Safe Fallback</span>
               </div>
               <div class="settings-content">
                 <div class="settings-row">
                   <div class="settings-info">
-                    <span class="settings-param">Green Status LED</span>
-                    <span class="settings-desc">Nominal operation status indicator (BCM 5 / Physical Pin 29)</span>
+                    <span class="settings-param">Machine 1 (Left / Mic 0) Status</span>
+                    <span class="settings-desc">Nominal Green (BCM 5 / Pin 29) · Fault Red (BCM 6 / Pin 31)</span>
                   </div>
-                  <span class="settings-badge pin-green" id="settings-green-state">GPIO BCM 5 · ON</span>
+                  <span class="settings-badge pin-green" id="settings-m1-state">M1 · GREEN (OK)</span>
                 </div>
                 <div class="settings-row">
                   <div class="settings-info">
-                    <span class="settings-param">Red Alarm LED</span>
-                    <span class="settings-desc">Active anomaly / fault alert indicator (BCM 6 / Physical Pin 31)</span>
+                    <span class="settings-param">Machine 2 (Right / Mic 1) Status</span>
+                    <span class="settings-desc">Nominal Green (BCM 17 / Pin 11) · Fault Red (BCM 27 / Pin 13)</span>
                   </div>
-                  <span class="settings-badge pin-red" id="settings-red-state">GPIO BCM 6 · OFF</span>
+                  <span class="settings-badge pin-green" id="settings-m2-state">M2 · GREEN (OK)</span>
                 </div>
                 <div class="settings-row">
                   <div class="settings-info">
@@ -834,6 +837,9 @@
                   </div>
                   <span class="settings-badge pin-cyan">3.3V Rail (Pins 1 &amp; 17)</span>
                 </div>
+                <!-- Hidden backward-compatible hooks -->
+                <span id="settings-green-state" style="display:none;"></span>
+                <span id="settings-red-state" style="display:none;"></span>
               </div>
             </div>
 
@@ -849,18 +855,36 @@
                 <div class="settings-row">
                   <div class="settings-info">
                     <span class="settings-param">Test Audio File (.wav)</span>
-                    <span class="settings-desc">Execute diagnostics and verify speech filter or fault classification</span>
+                    <span class="settings-desc">Select Mic 0 or Mic 1 to inject synthetic broken WAVs, extreme damaged WAVs, or speech</span>
                   </div>
                   <div class="settings-action-group">
+                    <select id="audio-test-mic" class="table-filter-select" title="Target Microphone Channel">
+                      <option value="0">Mic 0 — Machine 1 (Left / BCM 5 &amp; 6)</option>
+                      <option value="1">Mic 1 — Machine 2 (Right / BCM 17 &amp; 27)</option>
+                    </select>
                     <select id="audio-file-select" class="table-filter-select">
                       <option value="data/raw/test.wav">test.wav (Speech Filtered)</option>
+                      <option value="synthetic_broken_wavs/synthetic_bearing_fault_mic0.wav">synthetic_bearing_fault_mic0.wav (Synthetic)</option>
+                      <option value="synthetic_broken_wavs/synthetic_rotor_imbalance_mic0.wav">synthetic_rotor_imbalance_mic0.wav (Synthetic)</option>
+                      <option value="extreme_damaged_wavs/extreme_impeller_cavitation_mic1.wav">extreme_impeller_cavitation_mic1.wav (Extreme)</option>
+                      <option value="extreme_damaged_wavs/extreme_bearing_seizure_mic0.wav">extreme_bearing_seizure_mic0.wav (Extreme)</option>
                       <option value="data/raw/normal_sample.wav">normal_sample.wav (Baseline)</option>
                       <option value="data/raw/bearing_wear_sample.wav">bearing_wear_sample.wav (Bearing Wear)</option>
-                      <option value="data/raw/misalignment_sample.wav">misalignment_sample.wav (Misalignment)</option>
-                      <option value="data/raw/imbalance_sample.wav">imbalance_sample.wav (Imbalance)</option>
                       <option value="data/raw/cavitation_sample.wav">cavitation_sample.wav (Cavitation)</option>
                     </select>
                     <button id="btn-run-file-test" class="btn-primary-action btn-sm" type="button">Run Test</button>
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-info">
+                    <span class="settings-param">Quick Hackathon Demo Injections</span>
+                    <span class="settings-desc">One-click test: highlights selected mic RED while leaving other machine GREEN</span>
+                  </div>
+                  <div class="settings-action-group" style="flex-wrap: wrap; gap: 8px;">
+                    <button id="btn-quick-synthetic-m0" class="btn-secondary-action btn-sm" type="button">Mic 0: Synthetic Broken</button>
+                    <button id="btn-quick-extreme-m1" class="btn-secondary-action btn-sm" type="button">Mic 1: Extreme Cavitation</button>
+                    <button id="btn-quick-voice-filter" class="btn-secondary-action btn-sm" type="button">Mic 0: Voice Rejection</button>
+                    <button id="btn-quick-reset-normal" class="btn-secondary-action btn-sm" type="button">Reset Both (GREEN)</button>
                   </div>
                 </div>
                 <div class="settings-row" id="test-audio-result-row" style="display: none;">

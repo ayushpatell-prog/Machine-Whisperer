@@ -186,31 +186,45 @@ def run_live_tick():
         time.sleep(1.0)
         return
 
+    # Extract 2 channels for dual I2S microphones:
+    # mic 0 (channel 0) -> Machine 1 (Left / fan_id_00)
+    # mic 1 (channel 1) -> Machine 2 (Right / pump_id_00)
+    if audio.ndim == 1:
+        mic_0 = audio
+        mic_1 = audio
+    else:
+        mic_0 = audio[:, 0]
+        mic_1 = audio[:, 1] if audio.shape[1] >= 2 else audio[:, 0]
+
     dominant_angle = None
-    if active_channels >= 2:
+    if active_channels >= 2 and audio.ndim > 1 and audio.shape[1] >= 2:
         try:
-            dominant_angle, _ = estimate_doa(audio[:, 0], audio[:, 1], sr=sample_rate)
+            dominant_angle, _ = estimate_doa(mic_0, mic_1, sr=sample_rate)
         except Exception as e:
             logger.warning(f"DOA estimation error: {e}")
 
-    spectrum_bins = compute_spectrum_bins(audio[:, 0], num_bins=32)
+    spectrum_bins = compute_spectrum_bins(mic_0, num_bins=32)
 
     with state_lock:
         latest_doa = dominant_angle
         latest_spectrum = spectrum_bins
 
-        any_abnormal = False
-        any_voice = False
+        # Exclude test_room during live mic mode: dual-mic hackathon setup only tracks 2 machines
+        live_machines = [m for m in machines if m["id"] != "test_room"]
 
-        for m in machines:
+        m1_obj = next((m for m in live_machines if m["id"] == "fan_id_00"), live_machines[0] if live_machines else None)
+        m2_obj = next((m for m in live_machines if m["id"] == "pump_id_00"), live_machines[1] if len(live_machines) > 1 else None)
+
+        channel_map = {}
+        if m1_obj:
+            channel_map[m1_obj["id"]] = mic_0
+        if m2_obj:
+            channel_map[m2_obj["id"]] = mic_1
+
+        for m in live_machines:
+            sig = channel_map.get(m["id"], mic_0)
             try:
-                sig = (
-                    delay_and_sum(audio[:, 0], audio[:, 1], sr=sample_rate, angle_deg=m["angle"])
-                    if active_channels >= 2
-                    else audio[:, 0]
-                )
                 res = analyze_audio(sig, sample_rate, m["bundle"])
-
                 is_voice = bool(res.get("is_voice", False)) or (res.get("fault") == "voice_ignored")
 
                 if is_voice:
@@ -223,7 +237,6 @@ def run_live_tick():
                     alarm = m["debouncer"].update(False)
                     m["alarm"] = bool(alarm)
                     m["live_doa"] = dominant_angle if dominant_angle is not None else m["angle"]
-                    any_voice = True
 
                     # Log speech filtered reading in SQLite
                     log_event(
@@ -247,9 +260,6 @@ def run_live_tick():
                     m["alarm"] = bool(alarm)
                     m["live_doa"] = dominant_angle if dominant_angle is not None else m["angle"]
 
-                    if is_abnormal or alarm:
-                        any_abnormal = True
-
                     if alarm != m["last_alarm"]:
                         m["last_alarm"] = alarm
                         if alarm:
@@ -265,8 +275,24 @@ def run_live_tick():
             except Exception as e:
                 logger.error(f"Inference error on machine {m['name']}: {e}")
 
-        # Drive Raspberry Pi status LEDs & Active-Low Buzzer
-        hardware.set_state(is_abnormal=any_abnormal, is_voice=(any_voice and not any_abnormal))
+        # Update independent hardware actuators:
+        # Machine 1 (Left / Mic 0) & Machine 2 (Right / Mic 1)
+        m1_abnormal = bool(m1_obj["is_abnormal"]) if m1_obj else False
+        m1_alarm = bool(m1_obj["alarm"]) if m1_obj else False
+        m1_voice = bool(m1_obj.get("is_voice", False)) if m1_obj else False
+
+        m2_abnormal = bool(m2_obj["is_abnormal"]) if m2_obj else False
+        m2_alarm = bool(m2_obj["alarm"]) if m2_obj else False
+        m2_voice = bool(m2_obj.get("is_voice", False)) if m2_obj else False
+
+        hardware.set_machine_states(
+            m1_abnormal=m1_abnormal,
+            m1_alarm=m1_alarm,
+            m2_abnormal=m2_abnormal,
+            m2_alarm=m2_alarm,
+            m1_voice=m1_voice,
+            m2_voice=m2_voice,
+        )
 
 
 def run_demo_tick():
@@ -381,8 +407,27 @@ def run_demo_tick():
             elif not is_voice:
                 m["demo_fault_logged"] = None
 
-        # Drive Raspberry Pi status LEDs & Active-Low Buzzer
-        hardware.set_state(is_abnormal=any_abnormal, is_voice=(any_voice and not any_abnormal))
+        # Drive independent Raspberry Pi status LEDs & Active-Low Buzzer:
+        # Machine 1 (Left / Mic 0) & Machine 2 (Right / Mic 1)
+        m1_obj = next((m for m in machines if m["id"] == "fan_id_00"), machines[0] if machines else None)
+        m2_obj = next((m for m in machines if m["id"] == "pump_id_00"), machines[1] if len(machines) > 1 else None)
+
+        m1_abnormal = bool(m1_obj["is_abnormal"]) if m1_obj else False
+        m1_alarm = bool(m1_obj["alarm"]) if m1_obj else False
+        m1_voice = bool(m1_obj.get("is_voice", False)) if m1_obj else False
+
+        m2_abnormal = bool(m2_obj["is_abnormal"]) if m2_obj else False
+        m2_alarm = bool(m2_obj["alarm"]) if m2_obj else False
+        m2_voice = bool(m2_obj.get("is_voice", False)) if m2_obj else False
+
+        hardware.set_machine_states(
+            m1_abnormal=m1_abnormal,
+            m1_alarm=m1_alarm,
+            m2_abnormal=m2_abnormal,
+            m2_alarm=m2_alarm,
+            m1_voice=m1_voice,
+            m2_voice=m2_voice,
+        )
 
         # Update global spectrum and dominant DOA
         latest_spectrum = generate_simulated_spectrum(active_fault_seen)
@@ -422,7 +467,13 @@ def get_status():
     """Returns current telemetry status, machines, hardware pinout, spectrum, and DOA."""
     with state_lock:
         machine_status = []
-        for m in machines:
+        # Exclude test_room in Live Mic mode so room noise does not show up as a noisy test_room feed
+        if current_mode == "live":
+            active_machines = [m for m in machines if m["id"] != "test_room"]
+        else:
+            active_machines = machines
+
+        for m in active_machines:
             raw_hist = list(m["debouncer"].history)
             padded_hist = [False] * (5 - len(raw_hist)) + [bool(x) for x in raw_hist]
 
@@ -507,11 +558,24 @@ def trigger_demo_fault():
         with state_lock:
             for m in machines:
                 m["demo_fault"] = "normal"
-            hardware.set_state(is_abnormal=False, is_voice=False)
+                m["debouncer"].history.clear()
+                m["is_abnormal"] = False
+                m["alarm"] = False
+                m["is_voice"] = False
+            hardware.set_machine_states(
+                m1_abnormal=False, m1_alarm=False,
+                m2_abnormal=False, m2_alarm=False,
+                m1_voice=False, m2_voice=False
+            )
         logger.info("Reset all machines to normal.")
         return jsonify({"status": "ok", "message": "All machines reset to normal"})
 
     machine_id = data.get("machine") or data.get("machine_id")
+    if machine_id in ("machine_1", "m1", "machine1"):
+        machine_id = "fan_id_00"
+    elif machine_id in ("machine_2", "m2", "machine2"):
+        machine_id = "pump_id_00"
+
     fault = data.get("fault", "normal").lower()
 
     valid_faults = {
@@ -545,9 +609,14 @@ def trigger_demo_fault():
 
 @app.route("/api/audio/files", methods=["GET"])
 def get_audio_files():
-    """Return available test WAV files in data/ and data/raw/."""
+    """Return available test WAV files in synthetic_broken_wavs/, extreme_damaged_wavs/, and data/."""
     files = []
-    search_dirs = [RAW_DATA_DIR, BASE_DIR / "data"]
+    search_dirs = [
+        BASE_DIR / "synthetic_broken_wavs",
+        BASE_DIR / "extreme_damaged_wavs",
+        RAW_DATA_DIR,
+        BASE_DIR / "data",
+    ]
     seen = set()
 
     for sdir in search_dirs:
@@ -556,12 +625,23 @@ def get_audio_files():
                 if f.name not in seen:
                     seen.add(f.name)
                     is_speech = "test" in f.name.lower() or "voice" in f.name.lower()
+                    parent_name = f.parent.name
+                    category = (
+                        "synthetic_broken"
+                        if "synthetic" in parent_name or "synthetic" in f.name.lower()
+                        else (
+                            "extreme_damaged"
+                            if "extreme" in parent_name or "extreme" in f.name.lower()
+                            else ("speech" if is_speech else "raw_sample")
+                        )
+                    )
                     files.append(
                         {
                             "name": f.name,
                             "path": str(f.relative_to(BASE_DIR)).replace("\\", "/"),
                             "size_kb": round(f.stat().st_size / 1024, 1),
                             "is_speech": is_speech,
+                            "category": category,
                         }
                     )
     return jsonify({"status": "ok", "files": files})
@@ -572,18 +652,52 @@ def test_audio_file():
     """Load a WAV audio file, analyze with LOF and speech filter, update machine & GPIO."""
     data = request.get_json(silent=True) or {}
     file_path_rel = data.get("file_path", "data/raw/test.wav")
-    machine_id = data.get("machine_id", "fan_id_00")
+
+    # Determine target machine and mic channel (mic 0 -> fan_id_00, mic 1 -> pump_id_00)
+    mic_val = data.get("mic")
+    if mic_val is not None:
+        mic_str = str(mic_val).strip().lower()
+        if mic_str in ("0", "mic 0", "mic_0", "mic0", "left", "m1", "machine 1", "ch0", "channel 0"):
+            target_id = "fan_id_00"
+        elif mic_str in ("1", "mic 1", "mic_1", "mic1", "right", "m2", "machine 2", "ch1", "channel 1"):
+            target_id = "pump_id_00"
+        else:
+            target_id = "fan_id_00"
+    else:
+        req_id = data.get("machine_id") or data.get("machine") or "fan_id_00"
+        req_str = str(req_id).strip().lower()
+        if req_str in ("machine_1", "m1", "machine1", "mic 0", "mic_0", "mic0", "0", "left", "ch0", "channel 0"):
+            target_id = "fan_id_00"
+        elif req_str in ("machine_2", "m2", "machine2", "mic 1", "mic_1", "mic1", "1", "right", "ch1", "channel 1"):
+            target_id = "pump_id_00"
+        else:
+            target_id = req_id
 
     full_path = BASE_DIR / file_path_rel
     if not full_path.exists():
         return jsonify({"status": "error", "message": f"File not found: {file_path_rel}"}), 404
 
-    target_machine = next((m for m in machines if m["id"] == machine_id or m["name"] == machine_id), None)
+    target_machine = next((m for m in machines if m["id"] == target_id or m["name"] == target_id), None)
     if not target_machine:
-        return jsonify({"status": "error", "message": f"Machine '{machine_id}' not found"}), 404
+        target_machine = next((m for m in machines if m["id"] == "fan_id_00"), machines[0] if machines else None)
+    if not target_machine:
+        return jsonify({"status": "error", "message": f"Machine '{target_id}' not found"}), 404
+
+    # In direct WAV testing on one mic, the other machine is maintained nominal GREEN
+    other_machine = next((m for m in machines if m["id"] != target_machine["id"] and m["id"] != "test_room"), None)
 
     try:
-        y, sr = load_wav(str(full_path))
+        import soundfile as sf
+        raw_y, sr = sf.read(str(full_path), dtype="float32")
+        # Handle stereo input: if stereo and target is pump_id_00 (mic 1), select channel 1
+        if raw_y.ndim > 1:
+            if target_machine["id"] == "pump_id_00" and raw_y.shape[1] >= 2:
+                y = raw_y[:, 1]
+            else:
+                y = raw_y[:, 0]
+        else:
+            y = raw_y
+
         clip_len = min(len(y), int(sr * clip_seconds))
         chunk = y[:clip_len]
 
@@ -591,6 +705,7 @@ def test_audio_file():
         is_voice = bool(res.get("is_voice", False)) or (res.get("fault") == "voice_ignored")
 
         with state_lock:
+            # 1. Update the target machine
             if is_voice:
                 target_machine["is_voice"] = True
                 target_machine["is_abnormal"] = False
@@ -599,15 +714,40 @@ def test_audio_file():
                 target_machine["score"] = 0.0
                 target_machine["alarm"] = False
                 target_machine["debouncer"].update(False)
-                hardware.set_state(is_abnormal=False, is_voice=True)
             else:
                 target_machine["is_voice"] = False
                 target_machine["is_abnormal"] = bool(res["is_abnormal"])
                 target_machine["health"] = int(res["health"])
                 target_machine["fault"] = str(res["fault"]).upper()
                 target_machine["score"] = round(float(res["score"]), 4)
-                target_machine["alarm"] = target_machine["debouncer"].update(target_machine["is_abnormal"])
-                hardware.set_state(is_abnormal=target_machine["is_abnormal"])
+                # In direct test, update debouncer 3 times so abnormal test clips immediately debounces into ALARM
+                target_machine["debouncer"].history.clear()
+                for _ in range(3):
+                    alarm_state = target_machine["debouncer"].update(target_machine["is_abnormal"])
+                target_machine["alarm"] = bool(alarm_state)
+
+            # 2. Keep the other machine nominal GREEN
+            if other_machine:
+                other_machine["is_voice"] = False
+                other_machine["is_abnormal"] = False
+                other_machine["health"] = 96
+                other_machine["fault"] = "NORMAL"
+                other_machine["score"] = round(float(other_machine["threshold"] - 0.35), 4)
+                other_machine["alarm"] = False
+                other_machine["debouncer"].history.clear()
+
+            # 3. Update independent hardware actuators for Machine 1 and Machine 2
+            m1_obj = next((m for m in machines if m["id"] == "fan_id_00"), machines[0] if machines else None)
+            m2_obj = next((m for m in machines if m["id"] == "pump_id_00"), machines[1] if len(machines) > 1 else None)
+
+            hardware.set_machine_states(
+                m1_abnormal=bool(m1_obj["is_abnormal"]) if m1_obj else False,
+                m1_alarm=bool(m1_obj["alarm"]) if m1_obj else False,
+                m2_abnormal=bool(m2_obj["is_abnormal"]) if m2_obj else False,
+                m2_alarm=bool(m2_obj["alarm"]) if m2_obj else False,
+                m1_voice=bool(m1_obj.get("is_voice", False)) if m1_obj else False,
+                m2_voice=bool(m2_obj.get("is_voice", False)) if m2_obj else False,
+            )
 
             # Log event into SQLite
             log_event(
@@ -625,6 +765,14 @@ def test_audio_file():
                 "status": "ok",
                 "file": file_path_rel,
                 "machine": target_machine["name"],
+                "target_mic": 0 if target_machine["id"] == "fan_id_00" else 1,
+                "health": target_machine["health"],
+                "fault": target_machine["fault"],
+                "score": target_machine["score"],
+                "threshold": target_machine["threshold"],
+                "is_abnormal": target_machine["is_abnormal"],
+                "is_voice": target_machine["is_voice"],
+                "alarm": target_machine["alarm"],
                 "result": {
                     "score": target_machine["score"],
                     "threshold": target_machine["threshold"],
@@ -637,6 +785,9 @@ def test_audio_file():
                 "hardware": hardware.get_status(),
             }
         )
+    except Exception as e:
+        logger.error(f"Error testing audio file {file_path_rel}: {e}", exc_info=True)
+        return jsonify({"status": "error", "message": str(e)}), 500
     except Exception as e:
         logger.error(f"Error testing audio file {file_path_rel}: {e}", exc_info=True)
         return jsonify({"status": "error", "message": str(e)}), 500

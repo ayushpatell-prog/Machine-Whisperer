@@ -129,6 +129,32 @@
 
   // Settings View Elements
   const elSettingsChannelBadge = document.getElementById("settings-channel-badge");
+  const elSettingsHwPlatform = document.getElementById("settings-hw-platform");
+  const elSettingsM1State = document.getElementById("settings-m1-state");
+  const elSettingsM2State = document.getElementById("settings-m2-state");
+  const elSettingsBuzzerState = document.getElementById("settings-buzzer-state");
+
+  // Sidebar Hardware Pin Elements (Dual-Machine + Buzzer)
+  const elHwPlatformTag = document.getElementById("hw-platform-tag");
+  const elPinPillM1 = document.getElementById("pin-pill-m1");
+  const elPinDotM1 = document.getElementById("pin-dot-m1");
+  const elPinNameM1 = document.getElementById("pin-name-m1");
+  const elPinPillM2 = document.getElementById("pin-pill-m2");
+  const elPinDotM2 = document.getElementById("pin-dot-m2");
+  const elPinNameM2 = document.getElementById("pin-name-m2");
+  const elPinPillBuzzer = document.getElementById("pin-pill-buzzer");
+  const elPinPillI2s = document.getElementById("pin-pill-i2s");
+
+  // Audio Testing & Calibration Elements
+  const elAudioFileSelect = document.getElementById("audio-file-select");
+  const elBtnRunFileTest = document.getElementById("btn-run-file-test");
+  const elTestAudioResultRow = document.getElementById("test-audio-result-row");
+  const elTestFileResultDesc = document.getElementById("test-file-result-desc");
+  const elTestFileResultBadge = document.getElementById("test-file-result-badge");
+  const elCalibrateMachineSelect = document.getElementById("calibrate-machine-select");
+  const elInputCalibrateThreshold = document.getElementById("input-calibrate-threshold");
+  const elBtnSaveThreshold = document.getElementById("btn-save-threshold");
+  const elBtnAutoCalibrate = document.getElementById("btn-auto-calibrate");
 
   // Event Log View Elements
   const elEventSearchInput = document.getElementById("event-search-input");
@@ -1231,6 +1257,16 @@
   function renderOverviewCards(machines) {
     if (!elOverviewAssetsGrid) return;
 
+    // Remove orphaned cards (e.g. test_room excluded in Live Mic mode)
+    const activeIds = new Set(machines.map((m) => m.id));
+    const currentCards = elOverviewAssetsGrid.querySelectorAll(".asset-card");
+    currentCards.forEach((c) => {
+      const cId = c.id.replace("overview-card-", "");
+      if (!activeIds.has(cId)) {
+        c.remove();
+      }
+    });
+
     machines.forEach((m) => {
       if (!state.machineHistories[m.id]) {
         state.machineHistories[m.id] = new Array(30).fill(m.health);
@@ -1365,21 +1401,40 @@
   function renderSignalsMetrics(machines) {
     if (!elSignalsMetricsTbody) return;
 
+    // Remove orphaned table rows (e.g. test_room excluded in Live Mic mode)
+    const activeIds = new Set(machines.map((m) => m.id));
+    const currentRows = elSignalsMetricsTbody.querySelectorAll("tr");
+    currentRows.forEach((r) => {
+      const rId = r.id.replace("signals-tr-", "");
+      if (!activeIds.has(rId)) {
+        r.remove();
+      }
+    });
+
     if (elSignalsChannelInfo) {
       elSignalsChannelInfo.textContent = `${state.sampleRate / 1000} kHz · ${state.channels} channel${state.channels > 1 ? "s" : ""}`;
     }
 
     if (elSettingsChannelBadge) {
-      elSettingsChannelBadge.textContent = `${state.channels} Channel${state.channels > 1 ? "s (GCC-PHAT Beamformer)" : " (Auto-sensed)"}`;
+      elSettingsChannelBadge.textContent = `${state.channels} Channel${state.channels > 1 ? "s (Stereo I2S Mics)" : " (Auto-sensed)"}`;
     }
 
     machines.forEach((m) => {
       let tr = document.getElementById(`signals-tr-${m.id}`);
       const isInitial = !tr;
 
+      const isVoice = m.is_voice || m.fault === "VOICE_IGNORED" || m.fault === "voice_ignored";
       let statusPill = `<span class="status-pill pill-ok">Healthy</span>`;
       let healthColor = "color: var(--status-ok); font-weight: 600;";
-      if (m.alarm) {
+      let faultColor = m.fault === 'NORMAL' ? 'inherit' : 'var(--status-alarm)';
+      let faultText = m.fault;
+
+      if (isVoice) {
+        statusPill = `<span class="status-pill status-pill-voice">Speech Filtered</span>`;
+        healthColor = "color: #9BA3EB; font-weight: 600;";
+        faultColor = "#9BA3EB";
+        faultText = "VOICE IGNORED";
+      } else if (m.alarm) {
         statusPill = `<span class="status-pill pill-alarm">Alarm</span>`;
         healthColor = "color: var(--status-alarm); font-weight: 600;";
       } else if (m.health < 70) {
@@ -1393,7 +1448,7 @@
       const inner = `
         <td><strong>${m.name}</strong></td>
         <td class="table-mono" style="${healthColor}">${m.health}%</td>
-        <td style="color: ${m.fault === 'NORMAL' ? 'inherit' : 'var(--status-alarm)'}; font-weight: ${m.fault === 'NORMAL' ? '400' : '600'};">${m.fault}</td>
+        <td style="color: ${faultColor}; font-weight: ${m.fault === 'NORMAL' ? '400' : '600'};">${faultText}</td>
         <td class="table-mono">${m.score >= 0 ? "+" : ""}${m.score.toFixed(3)} <span style="color: #8291A5; font-size: 10px;">/ ${m.threshold.toFixed(2)}</span></td>
         <td class="table-mono">${activeCount}/5</td>
         <td>${statusPill}</td>
@@ -1423,6 +1478,9 @@
   }
 
   function updateDiagnosticsView() {
+    if (state.mode === "live" && state.selectedMachineId === "test_room") {
+      state.selectedMachineId = state.machines[0]?.id || "fan_id_00";
+    }
     const m = state.machines.find((x) => x.id === state.selectedMachineId) || state.machines[0];
     if (!m) return;
 
@@ -1449,9 +1507,15 @@
       elDiagHeroHealth.textContent = `${m.health}%`;
       elDiagHeroHealth.style.color = m.health < 50 ? "var(--status-alarm)" : (m.health < 70 ? "var(--status-warn)" : "var(--status-ok)");
     }
+    const isVoice = m.is_voice || m.fault === "voice_ignored" || m.fault === "VOICE_IGNORED";
     if (elDiagHeroStatusPill) {
-      elDiagHeroStatusPill.className = `status-pill ${m.alarm ? "pill-alarm" : (m.health < 70 ? "pill-warn" : "pill-ok")}`;
-      elDiagHeroStatusPill.textContent = m.alarm ? "Alarm (Debounced)" : (m.health < 70 ? "Warning" : "Healthy");
+      if (isVoice) {
+        elDiagHeroStatusPill.className = "status-pill status-pill-voice";
+        elDiagHeroStatusPill.textContent = "Speech Filtered";
+      } else {
+        elDiagHeroStatusPill.className = `status-pill ${m.alarm ? "pill-alarm" : (m.health < 70 ? "pill-warn" : "pill-ok")}`;
+        elDiagHeroStatusPill.textContent = m.alarm ? "Alarm (Debounced)" : (m.health < 70 ? "Warning" : "Healthy");
+      }
     }
 
     // Diagnostic Assessment Explanation
@@ -1459,7 +1523,10 @@
     let expTitle = "Diagnostic Assessment: Normal Operation";
     let expBody = "The acoustic feature vector is within normal baseline tolerances. Energy in rotational harmonics, broadband kurtosis, and high-frequency resonance remains within the 99th percentile threshold.";
 
-    if (fault === "imbalance") {
+    if (isVoice || fault === "voice_ignored") {
+      expTitle = "Diagnostic Assessment: Speech / Vocal Rejection Filter Active";
+      expBody = "Human vocal tract frequency modulation detected in acoustic band. The intelligent speech filter automatically suppresses false positive alarm detection and physical actuators (Both machines kept safe, buzzer OFF).";
+    } else if (fault === "imbalance") {
       expTitle = "Diagnostic Assessment: Rotor Mass Imbalance";
       expBody = "Significant 1x rotational harmonic peak detected at the shaft rotational frequency. Dynamic mass eccentricity causes centrifugal forces proportional to rotational speed squared, requiring rotor balancing.";
     } else if (fault === "misalignment") {
@@ -1694,21 +1761,30 @@
         openEventDetail(ev);
       });
 
-      let healthColor = "#38A987";
-      if (ev.health < 50) healthColor = "#E56F75";
-      else if (ev.health < 70) healthColor = "#E7A84B";
+      const isVoice = ev.fault === "VOICE_IGNORED" || ev.fault === "voice_ignored";
+      let healthColor = isVoice ? "#9BA3EB" : "#38A987";
+      if (!isVoice) {
+        if (ev.health < 50) healthColor = "#E56F75";
+        else if (ev.health < 70) healthColor = "#E7A84B";
+      }
 
       const angleStr = ev.angle_deg !== null ? `${ev.angle_deg >= 0 ? "+" : ""}${Number(ev.angle_deg).toFixed(0)}°` : "--";
       const scoreStr = `${ev.score >= 0 ? "+" : ""}${Number(ev.score).toFixed(3)}`;
+      const faultLabel = isVoice
+        ? '<span style="color: #9BA3EB; font-weight: 600;">VOICE IGNORED</span>'
+        : `<span style="color: var(--status-alarm); font-weight: 600;">${ev.fault}</span>`;
+      const statusPill = isVoice
+        ? '<span class="status-pill status-pill-voice">Filtered</span>'
+        : '<span class="status-pill pill-alarm">Alarm</span>';
 
       tr.innerHTML = `
         <td class="table-mono">${formatTimestamp(ev.timestamp)}</td>
         <td><strong>${ev.machine}</strong></td>
         <td class="table-mono" style="color: ${healthColor}; font-weight: 600;">${ev.health}%</td>
-        <td style="color: var(--status-alarm); font-weight: 600;">${ev.fault}</td>
+        <td>${faultLabel}</td>
         <td class="table-mono">${scoreStr}</td>
         <td class="table-mono">${angleStr}</td>
-        <td><span class="status-pill pill-alarm">Alarm</span></td>
+        <td>${statusPill}</td>
         <td><button class="btn-table-action" type="button">Inspect</button></td>
       `;
 
@@ -1747,7 +1823,9 @@
     if (elDetailBearing) elDetailBearing.textContent = ev.angle_deg !== null ? `${Number(ev.angle_deg).toFixed(1)}°` : "N/A";
 
     let explanation = `The asset '${ev.machine}' exceeded anomaly threshold with LOF score of ${Number(ev.score).toFixed(4)}, driving health to ${ev.health}%.`;
-    if (ev.fault.toUpperCase().includes("IMBALANCE")) {
+    if (ev.fault.toUpperCase().includes("VOICE")) {
+      explanation = `Human vocal tract frequencies detected on asset '${ev.machine}'. Acoustic speech filter rejected the signal to prevent false alarm trips (both machines kept in safe nominal state, buzzer silent).`;
+    } else if (ev.fault.toUpperCase().includes("IMBALANCE")) {
       explanation += " Spectral evidence: high 1x rotational harmonic energy indicates mass unbalance on the rotating axis.";
     } else if (ev.fault.toUpperCase().includes("MISALIGNMENT")) {
       explanation += " Spectral evidence: significant 2x and 3x harmonic rise indicates parallel or angular shaft misalignment.";
@@ -1882,6 +1960,11 @@
       renderSignalsMetrics(state.machines);
       updatePopoverMachines(state.machines);
       updateFilterOptions(state.machines);
+      updateCalibrateMachines(state.machines);
+
+      if (data.hardware) {
+        updateHardwareStatus(data.hardware);
+      }
 
       if (state.activeView === "diagnostics") {
         updateDiagnosticsView();
@@ -1892,6 +1975,273 @@
       console.warn("[Poll Status]", err);
     }
   }
+
+  // ==========================================================================
+  // HARDWARE STATUS (RPi 4 Dual-Machine GPIO Actuators & Fallback)
+  // ==========================================================================
+  function updateHardwareStatus(hw) {
+    if (!hw) return;
+
+    if (elHwPlatformTag) {
+      elHwPlatformTag.textContent = hw.is_real_gpio ? "Pi 4 (GPIO)" : "Safe Mock";
+      elHwPlatformTag.className = `hw-platform-tag ${hw.is_real_gpio ? "hw-tag-real" : ""}`;
+    }
+
+    // Machine 1 Indicator (Left / Mic 0)
+    if (elPinPillM1 && hw.machine_1) {
+      const isM1Fault = hw.machine_1.indicator === "RED";
+      elPinPillM1.className = `hw-pin-pill ${isM1Fault ? "pin-pill-red" : "pin-pill-green"} active`;
+      if (elPinDotM1) elPinDotM1.className = `hw-pin-dot ${isM1Fault ? "dot-alarm" : "dot-ok"}`;
+      if (elPinNameM1) elPinNameM1.textContent = `M1 (Mic 0): ${isM1Fault ? "FLT" : "OK"}`;
+    }
+    if (elSettingsM1State && hw.machine_1) {
+      const isM1Fault = hw.machine_1.indicator === "RED";
+      elSettingsM1State.textContent = `M1 (Mic 0) · ${isM1Fault ? "RED (FAULT)" : "GREEN (OK)"}`;
+      elSettingsM1State.className = `settings-badge ${isM1Fault ? "pin-red" : "pin-green"}`;
+    }
+
+    // Machine 2 Indicator (Right / Mic 1)
+    if (elPinPillM2 && hw.machine_2) {
+      const isM2Fault = hw.machine_2.indicator === "RED";
+      elPinPillM2.className = `hw-pin-pill ${isM2Fault ? "pin-pill-red" : "pin-pill-green"} active`;
+      if (elPinDotM2) elPinDotM2.className = `hw-pin-dot ${isM2Fault ? "dot-alarm" : "dot-ok"}`;
+      if (elPinNameM2) elPinNameM2.textContent = `M2 (Mic 1): ${isM2Fault ? "FLT" : "OK"}`;
+    }
+    if (elSettingsM2State && hw.machine_2) {
+      const isM2Fault = hw.machine_2.indicator === "RED";
+      elSettingsM2State.textContent = `M2 (Mic 1) · ${isM2Fault ? "RED (FAULT)" : "GREEN (OK)"}`;
+      elSettingsM2State.className = `settings-badge ${isM2Fault ? "pin-red" : "pin-green"}`;
+    }
+
+    // Active-Low Buzzer Status
+    if (elPinPillBuzzer && hw.buzzer) {
+      elPinPillBuzzer.classList.toggle("active", !!hw.buzzer.state);
+    }
+    if (elSettingsBuzzerState && hw.buzzer) {
+      elSettingsBuzzerState.textContent = `GPIO BCM 22 · ${hw.buzzer.state ? "ACTIVE (ALARM)" : "OFF (SILENT)"}`;
+      elSettingsBuzzerState.className = `settings-badge ${hw.buzzer.state ? "pin-coral" : ""}`;
+    }
+
+    // Platform Badge
+    if (elSettingsHwPlatform) {
+      elSettingsHwPlatform.textContent = hw.platform || (hw.is_real_gpio ? "Raspberry Pi 4 (Real GPIO)" : "Windows / Safe Fallback");
+    }
+  }
+
+  // ==========================================================================
+  // AUDIO FILE TESTING & THRESHOLD CALIBRATION
+  // ==========================================================================
+  function updateCalibrateMachines(machines) {
+    if (!elCalibrateMachineSelect) return;
+    const currentVal = elCalibrateMachineSelect.value;
+    const existing = Array.from(elCalibrateMachineSelect.options).map((o) => o.value);
+    const newOpts = machines.map((m) => m.id);
+
+    if (JSON.stringify(existing) !== JSON.stringify(newOpts)) {
+      elCalibrateMachineSelect.innerHTML = "";
+      machines.forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = `${m.name} (thresh: ${m.threshold.toFixed(3)})`;
+        elCalibrateMachineSelect.appendChild(opt);
+      });
+      elCalibrateMachineSelect.value = currentVal || (machines[0]?.id || "");
+      const selectedMach = machines.find((m) => m.id === elCalibrateMachineSelect.value);
+      if (selectedMach && elInputCalibrateThreshold && !elInputCalibrateThreshold.value) {
+        elInputCalibrateThreshold.value = selectedMach.threshold.toFixed(4);
+      }
+    }
+  }
+
+  elCalibrateMachineSelect?.addEventListener("change", () => {
+    const mach = state.machines.find((m) => m.id === elCalibrateMachineSelect.value);
+    if (mach && elInputCalibrateThreshold) {
+      elInputCalibrateThreshold.value = mach.threshold.toFixed(4);
+    }
+  });
+
+  // Load available audio files list from server
+  async function loadAudioFilesList() {
+    try {
+      const res = await fetch("/api/audio/files");
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.files) && data.files.length > 0 && elAudioFileSelect) {
+          elAudioFileSelect.innerHTML = "";
+          
+          const groups = {
+            synthetic_broken: document.createElement("optgroup"),
+            extreme_damaged: document.createElement("optgroup"),
+            speech: document.createElement("optgroup"),
+            raw_sample: document.createElement("optgroup"),
+          };
+          groups.synthetic_broken.label = "⚡ Synthetic Broken WAVs";
+          groups.extreme_damaged.label = "🔥 Extreme Damaged WAVs";
+          groups.speech.label = "🗣️ Speech / Voice Rejection";
+          groups.raw_sample.label = "📊 Benchmark Raw Samples";
+
+          data.files.forEach((f) => {
+            const opt = document.createElement("option");
+            opt.value = f.path;
+            const fName = f.name || f.filename;
+            opt.textContent = `${fName} (${f.size_kb ? f.size_kb + " KB" : ""})`;
+            const cat = f.category || (f.is_speech ? "speech" : "raw_sample");
+            if (groups[cat]) {
+              groups[cat].appendChild(opt);
+            } else {
+              groups.raw_sample.appendChild(opt);
+            }
+          });
+
+          Object.values(groups).forEach((grp) => {
+            if (grp.children.length > 0) elAudioFileSelect.appendChild(grp);
+          });
+        }
+      }
+    } catch (e) {
+      // Keep static defaults
+    }
+  }
+  loadAudioFilesList();
+
+  // Helper for direct file test execution
+  async function runDirectFileTest(filePath, micTarget) {
+    if (elBtnRunFileTest) {
+      elBtnRunFileTest.disabled = true;
+      elBtnRunFileTest.textContent = "Analyzing...";
+    }
+
+    try {
+      const res = await fetch("/api/audio/test-file", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file_path: filePath, mic: parseInt(micTarget, 10) }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        if (elTestAudioResultRow) elTestAudioResultRow.style.display = "flex";
+        if (elTestFileResultDesc) {
+          const micLabel = data.target_mic === 0 ? "Mic 0 (Machine 1 / Left)" : "Mic 1 (Machine 2 / Right)";
+          elTestFileResultDesc.textContent = `${micLabel} · ${data.machine} · Health: ${data.health}% · Score: ${data.score >= 0 ? "+" : ""}${data.score.toFixed(4)} · Voice Ignored: ${data.is_voice}`;
+        }
+        if (elTestFileResultBadge) {
+          elTestFileResultBadge.textContent = data.fault.toUpperCase();
+          if (data.is_voice) {
+            elTestFileResultBadge.className = "settings-badge status-pill-voice";
+          } else if (data.is_abnormal) {
+            elTestFileResultBadge.className = "settings-badge pin-red";
+          } else {
+            elTestFileResultBadge.className = "settings-badge pin-green";
+          }
+        }
+        await pollStatus();
+        await pollEvents();
+      } else {
+        alert(data.error || "Failed to analyze audio file.");
+      }
+    } catch (err) {
+      console.error("[Test File Error]", err);
+      alert("Error executing audio diagnostics test.");
+    } finally {
+      if (elBtnRunFileTest) {
+        elBtnRunFileTest.disabled = false;
+        elBtnRunFileTest.textContent = "Run Test";
+      }
+    }
+  }
+
+  // Run File Test Click Handler
+  elBtnRunFileTest?.addEventListener("click", async () => {
+    if (!elAudioFileSelect) return;
+    const filePath = elAudioFileSelect.value;
+    const micVal = document.getElementById("audio-test-mic")?.value || "0";
+    await runDirectFileTest(filePath, micVal);
+  });
+
+  // Quick Demo Injections Handlers
+  document.getElementById("btn-quick-synthetic-m0")?.addEventListener("click", async () => {
+    await runDirectFileTest("synthetic_broken_wavs/synthetic_bearing_fault_mic0.wav", 0);
+  });
+  document.getElementById("btn-quick-extreme-m1")?.addEventListener("click", async () => {
+    await runDirectFileTest("extreme_damaged_wavs/extreme_impeller_cavitation_mic1.wav", 1);
+  });
+  document.getElementById("btn-quick-voice-filter")?.addEventListener("click", async () => {
+    await runDirectFileTest("data/raw/test.wav", 0);
+  });
+  document.getElementById("btn-quick-reset-normal")?.addEventListener("click", async () => {
+    try {
+      await fetch("/api/demo/trigger", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reset: true }),
+      });
+      if (elTestAudioResultRow) elTestAudioResultRow.style.display = "none";
+      await pollStatus();
+      await pollEvents();
+    } catch (e) {
+      console.error("[Reset Error]", e);
+    }
+  });
+
+  // Save Threshold
+  elBtnSaveThreshold?.addEventListener("click", async () => {
+    const machineId = elCalibrateMachineSelect?.value;
+    const threshVal = parseFloat(elInputCalibrateThreshold?.value);
+    if (!machineId || isNaN(threshVal)) {
+      alert("Please select a machine and enter a valid numeric threshold.");
+      return;
+    }
+
+    try {
+      const res = await fetch("/api/calibrate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ machine: machineId, threshold: threshVal }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        alert(`Baseline threshold for '${data.machine}' updated to ${data.threshold.toFixed(4)}.`);
+        await pollStatus();
+      } else {
+        alert(data.error || "Failed to update threshold.");
+      }
+    } catch (err) {
+      console.error("[Save Threshold Error]", err);
+    }
+  });
+
+  // Auto-Calibrate Threshold
+  elBtnAutoCalibrate?.addEventListener("click", async () => {
+    const machineId = elCalibrateMachineSelect?.value;
+    if (!machineId) return;
+
+    const origText = elBtnAutoCalibrate.textContent;
+    elBtnAutoCalibrate.disabled = true;
+    elBtnAutoCalibrate.textContent = "Calibrating...";
+
+    try {
+      const res = await fetch("/api/calibrate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ machine: machineId, auto: true }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        if (elInputCalibrateThreshold) {
+          elInputCalibrateThreshold.value = data.threshold.toFixed(4);
+        }
+        alert(`Auto-calibrated threshold for '${data.machine}': ${data.threshold.toFixed(4)}.`);
+        await pollStatus();
+      } else {
+        alert(data.error || "Auto-calibration failed.");
+      }
+    } catch (err) {
+      console.error("[Auto-Calibrate Error]", err);
+    } finally {
+      elBtnAutoCalibrate.disabled = false;
+      elBtnAutoCalibrate.textContent = origText;
+    }
+  });
 
   async function pollEvents() {
     try {

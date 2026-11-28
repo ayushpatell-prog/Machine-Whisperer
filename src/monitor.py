@@ -62,6 +62,9 @@ def run_monitor(model_paths: list[Path], channels: int = 1, sr: int = 16000, cli
 
     machines = []
     for path in model_paths:
+        if "test_room" in str(path).lower():
+            # Exclude test_room in 2-machine, 2-mic hackathon setup
+            continue
         bundle = joblib.load(path)
         name = bundle.get("machine_name", path.stem.replace("_lof", ""))
         angle = float(bundle.get("angle_deg", 0.0))
@@ -98,20 +101,33 @@ def run_monitor(model_paths: list[Path], channels: int = 1, sr: int = 16000, cli
                 + (f" | Dominant DOA: {dominant_angle:+.1f} deg" if dominant_angle is not None else "")
                 + " ---"
             )
-            for m in machines:
-                sig = (
-                    delay_and_sum(audio[:, 0], audio[:, 1], sr=sr, angle_deg=m["angle"])
-                    if channels >= 2
-                    else audio[:, 0]
-                )
+            for idx, m in enumerate(machines):
+                # Dual-mic hackathon setup: mic 0 -> Machine 1, mic 1 -> Machine 2
+                if channels >= 2 and idx == 1 and audio.shape[1] >= 2:
+                    sig = audio[:, 1]
+                else:
+                    sig = audio[:, 0]
 
                 res = analyze_audio(sig, sr, m["bundle"])
-                alarm = m["debouncer"].update(res["is_abnormal"])
-                status = "ALARM!" if alarm else "OK    "
+                is_voice = bool(res.get("is_voice", False)) or (res.get("fault") == "voice_ignored")
+
+                if is_voice:
+                    # Voice rejection active: suppress false alarms
+                    alarm = m["debouncer"].update(False)
+                    status = "VOICE "
+                    health = 100
+                    fault_name = "voice_ignored"
+                    score_val = 0.0
+                else:
+                    alarm = m["debouncer"].update(res["is_abnormal"])
+                    status = "ALARM!" if alarm else "OK    "
+                    health = res["health"]
+                    fault_name = res["fault"]
+                    score_val = res["score"]
 
                 print(
-                    f"  [{m['name']:<12}] {status} | health={res['health']:3d}/100 | "
-                    f"fault={res['fault']:<16} | score={res['score']:.4f}"
+                    f"  [{m['name']:<12}] {status} | health={health:3d}/100 | "
+                    f"fault={fault_name:<16} | score={score_val:.4f}"
                 )
 
                 if alarm != m["last_alarm"]:
