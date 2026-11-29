@@ -1,9 +1,15 @@
+import atexit
 from collections import deque
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
+import shutil
+import signal
 import sqlite3
+import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -21,7 +27,7 @@ TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 # Re-use existing core modules & hardware controller
-from dashboard.hardware import RPiHardwareController
+from dashboard.hardware import hardware, RPiHardwareController
 from src.alerts import AlertController
 from src.diagnostics import Debouncer, analyze_audio, calibrate_threshold
 from src.doa import delay_and_sum, estimate_doa
@@ -40,19 +46,24 @@ app = Flask(
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
+# Audio hardware configuration (INMP441 I2S microphones on RPi 4)
+AUDIO_DEVICE = os.environ.get("MW_AUDIO_DEVICE", "plughw:3,0")
+AUDIO_SAMPLE_RATE = int(os.environ.get("MW_SAMPLE_RATE", "48000"))
+AUDIO_CLIP_SECONDS = float(os.environ.get("MW_CLIP_SECONDS", "1.0"))
+RMS_THRESH_DEFAULT = float(os.environ.get("THRESH", os.environ.get("MW_RMS_THRESHOLD", "0.125")))
+
 # Global runtime state
 state_lock = threading.Lock()
 stop_event = threading.Event()
 
 current_mode = "demo"  # default to demo so dashboard is immediately interactive
 active_channels = 2    # default to 2-channel stereo for dual INMP441 I2S mics
-sample_rate = 16000
-clip_seconds = 2.0
+sample_rate = AUDIO_SAMPLE_RATE
+clip_seconds = AUDIO_CLIP_SECONDS
 latest_doa: float | None = None
 latest_spectrum: list[float] = [0.0] * 32
 
-# Raspberry Pi 4 Hardware Controller (auto-mocks on Windows)
-hardware = RPiHardwareController()
+# Raspberry Pi 4 Hardware Controller (auto-mocks on Windows / non-Pi platform)
 alerts = hardware  # backward-compatible alias
 
 # Default machine angles if not embedded in model bundle
@@ -218,27 +229,85 @@ def generate_simulated_spectrum(active_fault: str | None = None) -> list[float]:
     return [float(np.clip(val, 0.03, 1.0)) for val in spectrum]
 
 
-def run_live_tick():
-    """Acquire 2-second clip from dual I2S microphones and evaluate all machines."""
-    global latest_doa, latest_spectrum, active_channels
-    import sounddevice as sd
+def capture_live_audio(
+    device: str = AUDIO_DEVICE,
+    sr: int = AUDIO_SAMPLE_RATE,
+    duration: float = AUDIO_CLIP_SECONDS,
+) -> np.ndarray | None:
+    """
+    Capture 2-channel audio (S32_LE at 48000 Hz) using arecord (on Linux/Raspberry Pi)
+    or sounddevice fallback with guaranteed temp file cleanup in a finally block.
+    Returns float32 audio array with shape (N, 2) or (N,), or None on capture failure.
+    """
+    # 1. Try arecord on Linux/Raspberry Pi (ALSA plughw:3,0, S32_LE, 2 channels)
+    has_arecord = bool(shutil.which("arecord"))
+    if has_arecord and os.name != "nt":
+        temp_path = None
+        try:
+            fd, temp_path = tempfile.mkstemp(prefix="mw_live_", suffix=".wav")
+            os.close(fd)
+            dur_int = max(1, int(round(duration)))
+            cmd = [
+                "arecord",
+                "-D", device,
+                "-c", "2",
+                "-r", str(sr),
+                "-f", "S32_LE",
+                "-d", str(dur_int),
+                "-t", "wav",
+                "-q",
+                temp_path,
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=duration + 4.0)
+            if res.returncode == 0 and os.path.exists(temp_path) and os.path.getsize(temp_path) > 44:
+                import soundfile as sf
+                audio, _ = sf.read(temp_path, dtype="float32")
+                return audio
+            else:
+                err_msg = res.stderr.decode("utf-8", errors="ignore")
+                logger.debug(f"[Audio] arecord rc={res.returncode}: {err_msg}")
+        except Exception as e:
+            logger.debug(f"[Audio] arecord capture failed ({e}), falling back to sounddevice")
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
 
+    # 2. Sounddevice fallback (Windows, testing, or desktop without arecord)
     try:
+        import sounddevice as sd
+        num_frames = int(duration * sr)
         audio = sd.rec(
-            int(clip_seconds * sample_rate),
-            samplerate=sample_rate,
-            channels=active_channels,
+            num_frames,
+            samplerate=sr,
+            channels=2,
             dtype="float32",
         )
         sd.wait()
+        return audio
     except Exception as e:
-        logger.warning(f"Live microphone capture failed: {e}. Waiting before retry...")
-        time.sleep(1.0)
+        logger.warning(f"[Audio] Live audio capture failed: {e}")
+        return None
+
+
+def run_live_tick():
+    """Acquire 1-second 2-channel 48000 Hz clip and perform live acoustic spike detection."""
+    global latest_doa, latest_spectrum, active_channels
+
+    audio = capture_live_audio(
+        device=AUDIO_DEVICE,
+        sr=sample_rate,
+        duration=clip_seconds,
+    )
+    if audio is None or len(audio) == 0:
+        time.sleep(0.5)
         return
 
     # Extract 2 channels for dual I2S microphones:
-    # mic 0 (channel 0) -> Machine 1 (Left / Machine A)
-    # mic 1 (channel 1) -> Machine 2 (Right / Machine B)
+    # Channel 0 -> Machine A (mic 0 / left)
+    # Channel 1 -> Machine B (mic 1 / right)
     if audio.ndim == 1:
         mic_0 = audio
         mic_1 = audio
@@ -246,102 +315,92 @@ def run_live_tick():
         mic_0 = audio[:, 0]
         mic_1 = audio[:, 1] if audio.shape[1] >= 2 else audio[:, 0]
 
+    # Compute per-channel RMS: sqrt(mean(ch**2))
+    rms_0 = float(np.sqrt(np.mean(mic_0.astype(np.float64)**2))) if len(mic_0) > 0 else 0.0
+    rms_1 = float(np.sqrt(np.mean(mic_1.astype(np.float64)**2))) if len(mic_1) > 0 else 0.0
+
+    # Fallback to MW_RMS_THRESHOLD or THRESH, default 0.125
+    thresh = float(os.environ.get("THRESH", os.environ.get("MW_RMS_THRESHOLD", str(RMS_THRESH_DEFAULT))))
+
     dominant_angle = None
-    if active_channels >= 2 and audio.ndim > 1 and audio.shape[1] >= 2:
+    if len(mic_0) > 256 and len(mic_1) > 256:
         try:
             dominant_angle, _ = estimate_doa(mic_0, mic_1, sr=sample_rate)
         except Exception as e:
-            logger.warning(f"DOA estimation error: {e}")
+            logger.debug(f"DOA estimation note: {e}")
 
-    spectrum_bins = compute_spectrum_bins(mic_0, num_bins=32)
+    try:
+        spectrum_bins = compute_spectrum_bins(mic_0, num_bins=32)
+    except Exception as e:
+        logger.debug(f"Spectrum computation note: {e}")
+        spectrum_bins = [0.0] * 32
 
     with state_lock:
         latest_doa = dominant_angle
         latest_spectrum = spectrum_bins
 
-        # Exclude test_room during live mic mode: dual-mic hackathon setup only tracks 2 machines
+        # Exclude test_room during live mic mode: dual-mic setup strictly tracks Machine A and Machine B
         live_machines = [m for m in machines if m["id"] != "test_room"]
-
         m1_obj = next((m for m in live_machines if m["id"] == "Machine A"), live_machines[0] if live_machines else None)
         m2_obj = next((m for m in live_machines if m["id"] == "Machine B"), live_machines[1] if len(live_machines) > 1 else None)
 
-        channel_map = {}
-        if m1_obj:
-            channel_map[m1_obj["id"]] = mic_0
-        if m2_obj:
-            channel_map[m2_obj["id"]] = mic_1
+        channel_evals = [
+            (m1_obj, rms_0, -45.0),
+            (m2_obj, rms_1, 45.0),
+        ]
 
-        for m in live_machines:
-            sig = channel_map.get(m["id"], mic_0)
-            try:
-                res = analyze_audio(sig, sample_rate, m["bundle"])
-                is_voice = bool(res.get("is_voice", False)) or (res.get("fault") == "voice_ignored")
+        for m, rms, default_angle in channel_evals:
+            if not m:
+                continue
 
-                if is_voice:
-                    # Speech rejection: Prevent false positive alarms!
-                    m["is_voice"] = True
-                    m["is_abnormal"] = False
-                    m["health"] = 100
-                    m["fault"] = "VOICE_IGNORED"
-                    m["score"] = 0.0
-                    alarm = m["debouncer"].update(False)
-                    m["alarm"] = bool(alarm)
-                    m["live_doa"] = dominant_angle if dominant_angle is not None else m["angle"]
+            m_thresh = float(m.get("rms_threshold") or thresh)
 
-                    # Log speech filtered reading in SQLite
+            if rms <= m_thresh:
+                # Normal healthy state: clear abnormal/alarm, NOMINAL fault, health in 95-99 range
+                m["is_abnormal"] = False
+                m["alarm"] = False
+                m["fault"] = "NOMINAL"
+                ratio = rms / max(m_thresh, 1e-6)
+                m["health"] = int(np.clip(round(99.0 - ratio * 4.0), 95, 99))
+                m["score"] = round(float(rms), 4)
+                m["debouncer"].history.clear()
+            else:
+                # Acoustic spike anomaly detected: dynamic health scaling 25-88 based on excess
+                m["is_abnormal"] = True
+                m["alarm"] = True
+                m["fault"] = "ACOUSTIC_SPIKE"
+                excess = (rms - m_thresh) / max(m_thresh, 1e-6)
+                scaled_health = int(round(88.0 - excess * 25.0))
+                m["health"] = int(np.clip(scaled_health, 25, 88))
+                m["score"] = round(float(rms), 4)
+                m["debouncer"].update(True)
+
+            m["live_doa"] = dominant_angle if dominant_angle is not None else m.get("angle", default_angle)
+
+            if m["alarm"] != m["last_alarm"]:
+                m["last_alarm"] = m["alarm"]
+                if m["alarm"]:
                     log_event(
                         machine=m["name"],
-                        health=100,
-                        fault="VOICE_IGNORED",
-                        score=0.0,
-                        alarm=False,
+                        health=m["health"],
+                        fault=m["fault"],
+                        score=m["score"],
+                        alarm=True,
                         angle_deg=m["live_doa"],
                         db_path=DB_PATH,
                     )
-                else:
-                    m["is_voice"] = False
-                    is_abnormal = bool(res["is_abnormal"])
-                    alarm = m["debouncer"].update(is_abnormal)
 
-                    m["health"] = int(res["health"])
-                    m["fault"] = str(res["fault"]).upper()
-                    m["score"] = float(res["score"])
-                    m["is_abnormal"] = is_abnormal
-                    m["alarm"] = bool(alarm)
-                    m["live_doa"] = dominant_angle if dominant_angle is not None else m["angle"]
-
-                    if alarm != m["last_alarm"]:
-                        m["last_alarm"] = alarm
-                        if alarm:
-                            log_event(
-                                machine=m["name"],
-                                health=m["health"],
-                                fault=m["fault"],
-                                score=m["score"],
-                                alarm=True,
-                                angle_deg=m["live_doa"],
-                                db_path=DB_PATH,
-                            )
-            except Exception as e:
-                logger.error(f"Inference error on machine {m['name']}: {e}")
-
-        # Update independent hardware actuators:
-        # Machine 1 (Left / Mic 0) & Machine 2 (Right / Mic 1)
+        # Update independent hardware actuators: Machine A (Ch0 / BCM 5 & 6) and Machine B (Ch1 / BCM 13 & 26)
         m1_abnormal = bool(m1_obj["is_abnormal"]) if m1_obj else False
         m1_alarm = bool(m1_obj["alarm"]) if m1_obj else False
-        m1_voice = bool(m1_obj.get("is_voice", False)) if m1_obj else False
-
         m2_abnormal = bool(m2_obj["is_abnormal"]) if m2_obj else False
         m2_alarm = bool(m2_obj["alarm"]) if m2_obj else False
-        m2_voice = bool(m2_obj.get("is_voice", False)) if m2_obj else False
 
         hardware.set_machine_states(
             m1_abnormal=m1_abnormal,
             m1_alarm=m1_alarm,
             m2_abnormal=m2_abnormal,
             m2_alarm=m2_alarm,
-            m1_voice=m1_voice,
-            m2_voice=m2_voice,
         )
 
 
@@ -904,6 +963,37 @@ def clear_events():
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
+def cleanup_resources(signum: Any = None, frame: Any = None):
+    """Clean shutdown handler: silences buzzer, turns off LEDs, closes GPIO, and deletes temp files."""
+    logger.info("Cleaning up resources on shutdown...")
+    stop_event.set()
+    try:
+        hardware.cleanup()
+    except Exception as e:
+        logger.warning(f"Hardware cleanup warning: {e}")
+
+    # Remove any leftover temporary live wav files
+    try:
+        temp_dir = Path(tempfile.gettempdir())
+        for f in temp_dir.glob("mw_live_*.wav"):
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+# Register signal and atexit handlers
+try:
+    signal.signal(signal.SIGINT, cleanup_resources)
+    signal.signal(signal.SIGTERM, cleanup_resources)
+except Exception:
+    pass
+
+atexit.register(cleanup_resources)
+
+
 def initialize_app():
     """Ensure database and machine models are loaded and worker started."""
     init_db(DB_PATH)
@@ -920,6 +1010,7 @@ if __name__ == "__main__":
     print("Starting Machine Whisperer Dashboard on http://0.0.0.0:5000")
     try:
         app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("Dashboard shutdown requested.")
     finally:
-        stop_event.set()
-        hardware.cleanup()
+        cleanup_resources()
