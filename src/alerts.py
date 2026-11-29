@@ -11,13 +11,17 @@ class AlertController:
     """Controls per-machine LEDs and a shared active-low buzzer on Raspberry Pi (auto-mocks on Windows)."""
 
     def __init__(self, machine_pins: dict[str, int] | None = None, buzzer_pin: int = 22):
-        # Default BCM pins: Machine 1 (fan_id_00) = BCM 6, Machine 2 (pump_id_00) = BCM 27
+        # Default BCM pins: Machine A (Mic 0) = BCM 6, Machine B (Mic 1) = BCM 26
         # Active-low Buzzer = BCM 22 (Pin 15)
         self.machine_pins = machine_pins or {
+            "Machine A": 6,
+            "Machine B": 26,
+            "machine_a": 6,
+            "machine_b": 26,
             "fan_id_00": 6,
-            "pump_id_00": 27,
+            "pump_id_00": 26,
             "motor_a": 6,
-            "motor_b": 27,
+            "motor_b": 26,
         }
         self.buzzer_pin = buzzer_pin
         self.leds = {}

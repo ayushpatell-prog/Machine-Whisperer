@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
+from typing import Any
 
 from flask import Flask, jsonify, render_template, request
 import joblib
@@ -56,16 +57,31 @@ alerts = hardware  # backward-compatible alias
 
 # Default machine angles if not embedded in model bundle
 DEFAULT_ANGLES = {
+    "Machine A": -45.0,
+    "Machine B": 45.0,
     "fan_id_00": -45.0,
-    "test_room": -30.0,
     "pump_id_00": 45.0,
+    "test_room": -30.0,
 }
 
 machines: list[dict] = []
 
 
+def resolve_machine(identifier: Any) -> dict | None:
+    """Resolve any machine ID, display name, channel number, or legacy alias to the machine dict."""
+    if identifier is None:
+        return None
+    s = str(identifier).strip().lower()
+    for m in machines:
+        if m["id"].lower() == s or m["name"].lower() == s:
+            return m
+        if s in [a.lower() for a in m.get("aliases", [])]:
+            return m
+    return None
+
+
 def discover_and_load_models():
-    """Discover all *_lof.joblib models in models/ and initialize runtime state."""
+    """Discover all *_lof.joblib models in models/ and initialize runtime state labeled as Machine A & Machine B."""
     global machines
     machines = []
     model_paths = sorted(MODELS_DIR.glob("*_lof.joblib"))
@@ -76,15 +92,46 @@ def discover_and_load_models():
     for path in model_paths:
         try:
             bundle = joblib.load(path)
-            machine_name = bundle.get("machine_name", path.stem.replace("_lof", ""))
+            stem = path.stem.replace("_lof", "")
+
+            # Map legacy file stems (fan_id_00 / pump_id_00) cleanly to Machine A and Machine B
+            if stem == "fan_id_00" or "fan" in stem:
+                machine_id = "Machine A"
+                machine_name = "Machine A"
+                channel_idx = 0
+                aliases = [
+                    "fan_id_00", "machine_1", "m1", "machine a", "machine_a",
+                    "mic 0", "mic_0", "mic0", "0", "left", "ch0", "channel 0"
+                ]
+            elif stem == "pump_id_00" or "pump" in stem:
+                machine_id = "Machine B"
+                machine_name = "Machine B"
+                channel_idx = 1
+                aliases = [
+                    "pump_id_00", "machine_2", "m2", "machine b", "machine_b",
+                    "mic 1", "mic_1", "mic1", "1", "right", "ch1", "channel 1"
+                ]
+            else:
+                machine_id = stem
+                machine_name = bundle.get("machine_name", stem)
+                channel_idx = None
+                aliases = [stem.lower()]
+
             stored_angle = bundle.get("angle_deg")
-            angle = float(stored_angle if stored_angle is not None else DEFAULT_ANGLES.get(machine_name, 0.0))
+            angle = float(
+                stored_angle
+                if stored_angle is not None
+                else DEFAULT_ANGLES.get(machine_id, DEFAULT_ANGLES.get(stem, 0.0))
+            )
             threshold = float(bundle.get("threshold", 0.0))
 
             machines.append(
                 {
-                    "id": machine_name,
+                    "id": machine_id,
                     "name": machine_name,
+                    "channel": channel_idx,
+                    "mic": f"Mic {channel_idx}" if channel_idx is not None else None,
+                    "aliases": aliases,
                     "path": str(path.relative_to(BASE_DIR)),
                     "angle": angle,
                     "bundle": bundle,
@@ -101,9 +148,12 @@ def discover_and_load_models():
                     "live_doa": angle,
                 }
             )
-            logger.info(f"Loaded machine model '{machine_name}' (angle={angle:+.1f} deg, thresh={threshold:.4f})")
+            logger.info(f"Loaded machine model '{machine_name}' (stem={stem}, angle={angle:+.1f} deg, thresh={threshold:.4f})")
         except Exception as e:
             logger.error(f"Failed to load model {path}: {e}")
+
+    # Ensure Machine A is first, Machine B is second
+    machines.sort(key=lambda m: (0 if m["id"] == "Machine A" else (1 if m["id"] == "Machine B" else 2)))
 
 
 def compute_spectrum_bins(audio_1d: np.ndarray, num_bins: int = 32) -> list[float]:
@@ -187,8 +237,8 @@ def run_live_tick():
         return
 
     # Extract 2 channels for dual I2S microphones:
-    # mic 0 (channel 0) -> Machine 1 (Left / fan_id_00)
-    # mic 1 (channel 1) -> Machine 2 (Right / pump_id_00)
+    # mic 0 (channel 0) -> Machine 1 (Left / Machine A)
+    # mic 1 (channel 1) -> Machine 2 (Right / Machine B)
     if audio.ndim == 1:
         mic_0 = audio
         mic_1 = audio
@@ -212,8 +262,8 @@ def run_live_tick():
         # Exclude test_room during live mic mode: dual-mic hackathon setup only tracks 2 machines
         live_machines = [m for m in machines if m["id"] != "test_room"]
 
-        m1_obj = next((m for m in live_machines if m["id"] == "fan_id_00"), live_machines[0] if live_machines else None)
-        m2_obj = next((m for m in live_machines if m["id"] == "pump_id_00"), live_machines[1] if len(live_machines) > 1 else None)
+        m1_obj = next((m for m in live_machines if m["id"] == "Machine A"), live_machines[0] if live_machines else None)
+        m2_obj = next((m for m in live_machines if m["id"] == "Machine B"), live_machines[1] if len(live_machines) > 1 else None)
 
         channel_map = {}
         if m1_obj:
@@ -409,8 +459,8 @@ def run_demo_tick():
 
         # Drive independent Raspberry Pi status LEDs & Active-Low Buzzer:
         # Machine 1 (Left / Mic 0) & Machine 2 (Right / Mic 1)
-        m1_obj = next((m for m in machines if m["id"] == "fan_id_00"), machines[0] if machines else None)
-        m2_obj = next((m for m in machines if m["id"] == "pump_id_00"), machines[1] if len(machines) > 1 else None)
+        m1_obj = next((m for m in machines if m["id"] == "Machine A"), machines[0] if machines else None)
+        m2_obj = next((m for m in machines if m["id"] == "Machine B"), machines[1] if len(machines) > 1 else None)
 
         m1_abnormal = bool(m1_obj["is_abnormal"]) if m1_obj else False
         m1_alarm = bool(m1_obj["alarm"]) if m1_obj else False
@@ -509,7 +559,7 @@ def get_status():
 
 @app.route("/api/events", methods=["GET"])
 def get_events():
-    """Return 25 most recent alarm and speech rejection rows from SQLite."""
+    """Return 25 most recent alarm and speech rejection rows from SQLite, normalized to Machine A & Machine B."""
     init_db(DB_PATH)
     try:
         with sqlite3.connect(DB_PATH) as conn:
@@ -522,7 +572,16 @@ def get_events():
                 LIMIT 25
                 """
             ).fetchall()
-            return jsonify([dict(r) for r in rows])
+            events = []
+            for r in rows:
+                d = dict(r)
+                m_name = d.get("machine", "")
+                if m_name in ("fan_id_00", "fan_00", "Machine 1", "machine_1", "m1"):
+                    d["machine"] = "Machine A"
+                elif m_name in ("pump_id_00", "pump_00", "Machine 2", "machine_2", "m2"):
+                    d["machine"] = "Machine B"
+                events.append(d)
+            return jsonify(events)
     except Exception as e:
         logger.error(f"Failed to query events: {e}")
         return jsonify([])
@@ -571,10 +630,12 @@ def trigger_demo_fault():
         return jsonify({"status": "ok", "message": "All machines reset to normal"})
 
     machine_id = data.get("machine") or data.get("machine_id")
-    if machine_id in ("machine_1", "m1", "machine1"):
-        machine_id = "fan_id_00"
-    elif machine_id in ("machine_2", "m2", "machine2"):
-        machine_id = "pump_id_00"
+    target_m = resolve_machine(machine_id)
+    if not target_m:
+        return (
+            jsonify({"status": "error", "message": f"Machine '{machine_id}' not found"}),
+            404,
+        )
 
     fault = data.get("fault", "normal").lower()
 
@@ -593,18 +654,10 @@ def trigger_demo_fault():
         )
 
     with state_lock:
-        matched = False
-        for m in machines:
-            if m["id"] == machine_id or m["name"] == machine_id:
-                m["demo_fault"] = fault
-                matched = True
-                logger.info(f"Injected demo fault '{fault}' on machine '{m['name']}'")
-                break
+        target_m["demo_fault"] = fault
+        logger.info(f"Injected demo fault '{fault}' on machine '{target_m['name']}'")
 
-        if not matched:
-            return jsonify({"status": "error", "message": f"Machine '{machine_id}' not found"}), 404
-
-    return jsonify({"status": "ok", "machine": machine_id, "fault": fault})
+    return jsonify({"status": "ok", "machine": target_m["name"], "fault": fault})
 
 
 @app.route("/api/audio/files", methods=["GET"])
@@ -653,35 +706,22 @@ def test_audio_file():
     data = request.get_json(silent=True) or {}
     file_path_rel = data.get("file_path", "data/raw/test.wav")
 
-    # Determine target machine and mic channel (mic 0 -> fan_id_00, mic 1 -> pump_id_00)
+    # Determine target machine and mic channel (mic 0 -> Machine A, mic 1 -> Machine B)
     mic_val = data.get("mic")
     if mic_val is not None:
-        mic_str = str(mic_val).strip().lower()
-        if mic_str in ("0", "mic 0", "mic_0", "mic0", "left", "m1", "machine 1", "ch0", "channel 0"):
-            target_id = "fan_id_00"
-        elif mic_str in ("1", "mic 1", "mic_1", "mic1", "right", "m2", "machine 2", "ch1", "channel 1"):
-            target_id = "pump_id_00"
-        else:
-            target_id = "fan_id_00"
+        target_machine = resolve_machine(str(mic_val))
     else:
-        req_id = data.get("machine_id") or data.get("machine") or "fan_id_00"
-        req_str = str(req_id).strip().lower()
-        if req_str in ("machine_1", "m1", "machine1", "mic 0", "mic_0", "mic0", "0", "left", "ch0", "channel 0"):
-            target_id = "fan_id_00"
-        elif req_str in ("machine_2", "m2", "machine2", "mic 1", "mic_1", "mic1", "1", "right", "ch1", "channel 1"):
-            target_id = "pump_id_00"
-        else:
-            target_id = req_id
+        req_id = data.get("machine_id") or data.get("machine") or "Machine A"
+        target_machine = resolve_machine(req_id)
+
+    if not target_machine:
+        target_machine = next((m for m in machines if m["id"] == "Machine A"), machines[0] if machines else None)
+    if not target_machine:
+        return jsonify({"status": "error", "message": "Machine not found"}), 404
 
     full_path = BASE_DIR / file_path_rel
     if not full_path.exists():
         return jsonify({"status": "error", "message": f"File not found: {file_path_rel}"}), 404
-
-    target_machine = next((m for m in machines if m["id"] == target_id or m["name"] == target_id), None)
-    if not target_machine:
-        target_machine = next((m for m in machines if m["id"] == "fan_id_00"), machines[0] if machines else None)
-    if not target_machine:
-        return jsonify({"status": "error", "message": f"Machine '{target_id}' not found"}), 404
 
     # In direct WAV testing on one mic, the other machine is maintained nominal GREEN
     other_machine = next((m for m in machines if m["id"] != target_machine["id"] and m["id"] != "test_room"), None)
@@ -689,9 +729,9 @@ def test_audio_file():
     try:
         import soundfile as sf
         raw_y, sr = sf.read(str(full_path), dtype="float32")
-        # Handle stereo input: if stereo and target is pump_id_00 (mic 1), select channel 1
+        # Handle stereo input: if stereo and target is Machine B (mic 1), select channel 1
         if raw_y.ndim > 1:
-            if target_machine["id"] == "pump_id_00" and raw_y.shape[1] >= 2:
+            if target_machine["id"] == "Machine B" and raw_y.shape[1] >= 2:
                 y = raw_y[:, 1]
             else:
                 y = raw_y[:, 0]
@@ -737,8 +777,8 @@ def test_audio_file():
                 other_machine["debouncer"].history.clear()
 
             # 3. Update independent hardware actuators for Machine 1 and Machine 2
-            m1_obj = next((m for m in machines if m["id"] == "fan_id_00"), machines[0] if machines else None)
-            m2_obj = next((m for m in machines if m["id"] == "pump_id_00"), machines[1] if len(machines) > 1 else None)
+            m1_obj = next((m for m in machines if m["id"] == "Machine A"), machines[0] if machines else None)
+            m2_obj = next((m for m in machines if m["id"] == "Machine B"), machines[1] if len(machines) > 1 else None)
 
             hardware.set_machine_states(
                 m1_abnormal=bool(m1_obj["is_abnormal"]) if m1_obj else False,
@@ -765,7 +805,7 @@ def test_audio_file():
                 "status": "ok",
                 "file": file_path_rel,
                 "machine": target_machine["name"],
-                "target_mic": 0 if target_machine["id"] == "fan_id_00" else 1,
+                "target_mic": 0 if target_machine["id"] == "Machine A" else 1,
                 "health": target_machine["health"],
                 "fault": target_machine["fault"],
                 "score": target_machine["score"],
@@ -788,20 +828,17 @@ def test_audio_file():
     except Exception as e:
         logger.error(f"Error testing audio file {file_path_rel}: {e}", exc_info=True)
         return jsonify({"status": "error", "message": str(e)}), 500
-    except Exception as e:
-        logger.error(f"Error testing audio file {file_path_rel}: {e}", exc_info=True)
-        return jsonify({"status": "error", "message": str(e)}), 500
 
 
 @app.route("/api/calibrate", methods=["POST"])
 def calibrate_machine_threshold():
     """Calibrate or manually update the LOF anomaly threshold for a machine model."""
     data = request.get_json(silent=True) or {}
-    machine_id = data.get("machine_id", "fan_id_00")
+    machine_id = data.get("machine_id", "Machine A")
     new_thresh = data.get("threshold")
     auto_calibrate = data.get("auto", False)
 
-    target_machine = next((m for m in machines if m["id"] == machine_id or m["name"] == machine_id), None)
+    target_machine = resolve_machine(machine_id)
     if not target_machine:
         return jsonify({"status": "error", "message": f"Machine not found: {machine_id}"}), 404
 

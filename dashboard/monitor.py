@@ -4,7 +4,7 @@ Tracks Machine 1 (mic 0 / left) and Machine 2 (mic 1 / right) independently.
 
 Features:
 - Excludes test_room in 2-mic live mode so room/crowd noise never shows up as a noisy channel.
-- Evaluates mic 0 (Machine 1 / fan_id_00) and mic 1 (Machine 2 / pump_id_00) independently with separate Debouncer instances.
+- Evaluates mic 0 (Machine 1 / Machine A) and mic 1 (Machine 2 / Machine B) independently with separate Debouncer instances.
 - Speech rejection (voice_ignored / is_voice -> health=100, is_abnormal=False, alarm=False).
 - Hardware actuation via dashboard.hardware (safe mock on Windows, real GPIO on Raspberry Pi 4):
     - Both motors normal: M1 GREEN, M2 GREEN, Buzzer OFF.
@@ -122,11 +122,22 @@ def run_monitor(
             continue
 
         bundle = joblib.load(path)
-        name = bundle.get("machine_name", stem)
-        angle = float(bundle.get("angle_deg", 0.0))
+        if stem == "fan_id_00" or "fan" in stem:
+            name = "Machine A"
+            m_id = "Machine A"
+            angle = float(bundle.get("angle_deg", -45.0))
+        elif stem == "pump_id_00" or "pump" in stem:
+            name = "Machine B"
+            m_id = "Machine B"
+            angle = float(bundle.get("angle_deg", 45.0))
+        else:
+            name = bundle.get("machine_name", stem)
+            m_id = stem
+            angle = float(bundle.get("angle_deg", 0.0))
+
         machines.append(
             {
-                "id": stem,
+                "id": m_id,
                 "name": name,
                 "angle": angle,
                 "bundle": bundle,
@@ -137,6 +148,9 @@ def run_monitor(
                 "is_voice": False,
             }
         )
+
+    # Ensure Machine A is first, Machine B is second
+    machines.sort(key=lambda m: (0 if m["id"] == "Machine A" else (1 if m["id"] == "Machine B" else 2)))
 
     if not machines:
         logger.error("No valid machine models loaded. Exiting.")
@@ -221,8 +235,8 @@ def run_monitor(
             f"alarm={target_machine['alarm']}"
         )
         logger.info(
-            f"Hardware State: M1(Mic 0)={hw_stat['machine_1']['indicator']} (Pin 29/31), "
-            f"M2(Mic 1)={hw_stat['machine_2']['indicator']} (Pin 11/13), "
+            f"Hardware State: Machine A (Mic 0)={hw_stat['machine_a']['indicator']} (Pin 29/31), "
+            f"Machine B (Mic 1)={hw_stat['machine_b']['indicator']} (Pin 33/37), "
             f"Buzzer={hw_stat['buzzer']['state']} (Pin 15 active-low)"
         )
         return
@@ -230,8 +244,8 @@ def run_monitor(
     # Live microphone monitoring loop
     logger.info(
         f"Monitoring Live I2S Microphones ({channels}ch, {sr} Hz, {clip_sec}s chunks). "
-        f"Mic 0 -> Machine 1 ({machines[0]['name']}), "
-        f"Mic 1 -> Machine 2 ({machines[1]['name'] if len(machines) > 1 else 'None'}). "
+        f"Mic 0 -> Machine A ({machines[0]['name']}), "
+        f"Mic 1 -> Machine B ({machines[1]['name'] if len(machines) > 1 else 'None'}). "
         f"Press Ctrl+C to stop.\n"
     )
 

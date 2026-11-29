@@ -103,19 +103,19 @@
             <span class="hw-platform-tag" id="hw-platform-tag">Safe Mock</span>
           </div>
           <div class="hw-pins-grid">
-            <div class="hw-pin-pill pin-pill-green active" id="pin-pill-m1" title="Machine 1 (Left / Mic 0): BCM 5 Green (OK) / BCM 6 Red (Fault)">
+            <div class="hw-pin-pill pin-pill-green active" id="pin-pill-m1" title="Machine A (Left / Mic 0): BCM 5 Green (OK) / BCM 6 Red (Fault)">
               <span class="hw-pin-dot dot-ok" id="pin-dot-m1"></span>
-              <span class="hw-pin-name" id="pin-name-m1">M1 (Mic 0): OK</span>
+              <span class="hw-pin-name" id="pin-name-m1">Machine A: OK</span>
             </div>
-            <div class="hw-pin-pill pin-pill-green active" id="pin-pill-m2" title="Machine 2 (Right / Mic 1): BCM 17 Green (OK) / BCM 27 Red (Fault)">
+            <div class="hw-pin-pill pin-pill-green active" id="pin-pill-m2" title="Machine B (Right / Mic 1): BCM 13 Green (OK) / BCM 26 Red (Fault)">
               <span class="hw-pin-dot dot-ok" id="pin-dot-m2"></span>
-              <span class="hw-pin-name" id="pin-name-m2">M2 (Mic 1): OK</span>
+              <span class="hw-pin-name" id="pin-name-m2">Machine B: OK</span>
             </div>
             <div class="hw-pin-pill pin-pill-buzzer" id="pin-pill-buzzer" title="Buzzer (BCM 22 / Pin 15, Active-Low) - Alarm Buzzer">
               <span class="hw-pin-dot dot-buzzer"></span>
               <span class="hw-pin-name">BUZZ (BCM 22)</span>
             </div>
-            <div class="hw-pin-pill pin-pill-i2s active" id="pin-pill-i2s" title="Dual INMP441 I2S Stereo: Mic 0 -> M1, Mic 1 -> M2">
+            <div class="hw-pin-pill pin-pill-i2s active" id="pin-pill-i2s" title="Dual INMP441 I2S Stereo: Mic 0 -> Machine A, Mic 1 -> Machine B">
               <span class="hw-pin-dot dot-cyan"></span>
               <span class="hw-pin-name">2-MIC I2S</span>
             </div>
@@ -469,7 +469,7 @@
             <div class="diag-hero-main">
               <div class="diag-hero-left">
                 <div class="diag-hero-name-row">
-                  <h2 class="diag-hero-name" id="diag-hero-machine-name">fan_id_00</h2>
+                  <h2 class="diag-hero-name" id="diag-hero-machine-name">Machine A</h2>
                   <span class="status-pill pill-ok" id="diag-hero-status-pill">Healthy</span>
                 </div>
                 <div class="diag-hero-meta-row">
@@ -811,17 +811,17 @@
               <div class="settings-content">
                 <div class="settings-row">
                   <div class="settings-info">
-                    <span class="settings-param">Machine 1 (Left / Mic 0) Status</span>
+                    <span class="settings-param">Machine A (Left / Mic 0) Status</span>
                     <span class="settings-desc">Nominal Green (BCM 5 / Pin 29) · Fault Red (BCM 6 / Pin 31)</span>
                   </div>
-                  <span class="settings-badge pin-green" id="settings-m1-state">M1 · GREEN (OK)</span>
+                  <span class="settings-badge pin-green" id="settings-m1-state">Machine A · GREEN (OK)</span>
                 </div>
                 <div class="settings-row">
                   <div class="settings-info">
-                    <span class="settings-param">Machine 2 (Right / Mic 1) Status</span>
-                    <span class="settings-desc">Nominal Green (BCM 17 / Pin 11) · Fault Red (BCM 27 / Pin 13)</span>
+                    <span class="settings-param">Machine B (Right / Mic 1) Status</span>
+                    <span class="settings-desc">Nominal Green (BCM 13 / Pin 33) · Fault Red (BCM 26 / Pin 37)</span>
                   </div>
-                  <span class="settings-badge pin-green" id="settings-m2-state">M2 · GREEN (OK)</span>
+                  <span class="settings-badge pin-green" id="settings-m2-state">Machine B · GREEN (OK)</span>
                 </div>
                 <div class="settings-row">
                   <div class="settings-info">
@@ -859,8 +859,8 @@
                   </div>
                   <div class="settings-action-group">
                     <select id="audio-test-mic" class="table-filter-select" title="Target Microphone Channel">
-                      <option value="0">Mic 0 — Machine 1 (Left / BCM 5 &amp; 6)</option>
-                      <option value="1">Mic 1 — Machine 2 (Right / BCM 17 &amp; 27)</option>
+                      <option value="0">Mic 0 — Machine A (Left / BCM 5 &amp; 6)</option>
+                      <option value="1">Mic 1 — Machine B (Right / BCM 13 &amp; 26)</option>
                     </select>
                     <select id="audio-file-select" class="table-filter-select">
                       <option value="data/raw/test.wav">test.wav (Speech Filtered)</option>
@@ -881,9 +881,9 @@
                     <span class="settings-desc">One-click test: highlights selected mic RED while leaving other machine GREEN</span>
                   </div>
                   <div class="settings-action-group" style="flex-wrap: wrap; gap: 8px;">
-                    <button id="btn-quick-synthetic-m0" class="btn-secondary-action btn-sm" type="button">Mic 0: Synthetic Broken</button>
-                    <button id="btn-quick-extreme-m1" class="btn-secondary-action btn-sm" type="button">Mic 1: Extreme Cavitation</button>
-                    <button id="btn-quick-voice-filter" class="btn-secondary-action btn-sm" type="button">Mic 0: Voice Rejection</button>
+                    <button id="btn-quick-synthetic-m0" class="btn-secondary-action btn-sm" type="button">Machine A: Synthetic Broken</button>
+                    <button id="btn-quick-extreme-m1" class="btn-secondary-action btn-sm" type="button">Machine B: Extreme Cavitation</button>
+                    <button id="btn-quick-voice-filter" class="btn-secondary-action btn-sm" type="button">Machine A: Voice Rejection</button>
                     <button id="btn-quick-reset-normal" class="btn-secondary-action btn-sm" type="button">Reset Both (GREEN)</button>
                   </div>
                 </div>
@@ -972,7 +972,7 @@
         <div class="detail-grid">
           <div class="detail-cell">
             <span class="detail-label">Asset</span>
-            <span class="detail-val" id="detail-machine">fan_id_00</span>
+            <span class="detail-val" id="detail-machine">Machine A</span>
           </div>
           <div class="detail-cell">
             <span class="detail-label">Timestamp</span>

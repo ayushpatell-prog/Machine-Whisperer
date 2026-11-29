@@ -11,7 +11,7 @@
   // Application State
   const state = {
     activeView: "overview",
-    selectedMachineId: "fan_id_00",
+    selectedMachineId: "Machine A",
     mode: "demo",
     channels: 1,
     sampleRate: 16000,
@@ -1479,7 +1479,7 @@
 
   function updateDiagnosticsView() {
     if (state.mode === "live" && state.selectedMachineId === "test_room") {
-      state.selectedMachineId = state.machines[0]?.id || "fan_id_00";
+      state.selectedMachineId = state.machines[0]?.id || "Machine A";
     }
     const m = state.machines.find((x) => x.id === state.selectedMachineId) || state.machines[0];
     if (!m) return;
@@ -1987,29 +1987,31 @@
       elHwPlatformTag.className = `hw-platform-tag ${hw.is_real_gpio ? "hw-tag-real" : ""}`;
     }
 
-    // Machine 1 Indicator (Left / Mic 0)
-    if (elPinPillM1 && hw.machine_1) {
-      const isM1Fault = hw.machine_1.indicator === "RED";
+    // Machine A Indicator (Left / Mic 0)
+    const machA = hw.machine_a || hw.machine_1;
+    if (elPinPillM1 && machA) {
+      const isM1Fault = machA.indicator === "RED";
       elPinPillM1.className = `hw-pin-pill ${isM1Fault ? "pin-pill-red" : "pin-pill-green"} active`;
       if (elPinDotM1) elPinDotM1.className = `hw-pin-dot ${isM1Fault ? "dot-alarm" : "dot-ok"}`;
-      if (elPinNameM1) elPinNameM1.textContent = `M1 (Mic 0): ${isM1Fault ? "FLT" : "OK"}`;
+      if (elPinNameM1) elPinNameM1.textContent = `Machine A: ${isM1Fault ? "FLT" : "OK"}`;
     }
-    if (elSettingsM1State && hw.machine_1) {
-      const isM1Fault = hw.machine_1.indicator === "RED";
-      elSettingsM1State.textContent = `M1 (Mic 0) · ${isM1Fault ? "RED (FAULT)" : "GREEN (OK)"}`;
+    if (elSettingsM1State && machA) {
+      const isM1Fault = machA.indicator === "RED";
+      elSettingsM1State.textContent = `Machine A (Mic 0) · ${isM1Fault ? "RED (FAULT)" : "GREEN (OK)"}`;
       elSettingsM1State.className = `settings-badge ${isM1Fault ? "pin-red" : "pin-green"}`;
     }
 
-    // Machine 2 Indicator (Right / Mic 1)
-    if (elPinPillM2 && hw.machine_2) {
-      const isM2Fault = hw.machine_2.indicator === "RED";
+    // Machine B Indicator (Right / Mic 1)
+    const machB = hw.machine_b || hw.machine_2;
+    if (elPinPillM2 && machB) {
+      const isM2Fault = machB.indicator === "RED";
       elPinPillM2.className = `hw-pin-pill ${isM2Fault ? "pin-pill-red" : "pin-pill-green"} active`;
       if (elPinDotM2) elPinDotM2.className = `hw-pin-dot ${isM2Fault ? "dot-alarm" : "dot-ok"}`;
-      if (elPinNameM2) elPinNameM2.textContent = `M2 (Mic 1): ${isM2Fault ? "FLT" : "OK"}`;
+      if (elPinNameM2) elPinNameM2.textContent = `Machine B: ${isM2Fault ? "FLT" : "OK"}`;
     }
-    if (elSettingsM2State && hw.machine_2) {
-      const isM2Fault = hw.machine_2.indicator === "RED";
-      elSettingsM2State.textContent = `M2 (Mic 1) · ${isM2Fault ? "RED (FAULT)" : "GREEN (OK)"}`;
+    if (elSettingsM2State && machB) {
+      const isM2Fault = machB.indicator === "RED";
+      elSettingsM2State.textContent = `Machine B (Mic 1) · ${isM2Fault ? "RED (FAULT)" : "GREEN (OK)"}`;
       elSettingsM2State.className = `settings-badge ${isM2Fault ? "pin-red" : "pin-green"}`;
     }
 
@@ -2121,7 +2123,7 @@
       if (res.ok) {
         if (elTestAudioResultRow) elTestAudioResultRow.style.display = "flex";
         if (elTestFileResultDesc) {
-          const micLabel = data.target_mic === 0 ? "Mic 0 (Machine 1 / Left)" : "Mic 1 (Machine 2 / Right)";
+          const micLabel = data.target_mic === 0 ? "Mic 0 (Machine A / Left)" : "Mic 1 (Machine B / Right)";
           elTestFileResultDesc.textContent = `${micLabel} · ${data.machine} · Health: ${data.health}% · Score: ${data.score >= 0 ? "+" : ""}${data.score.toFixed(4)} · Voice Ignored: ${data.is_voice}`;
         }
         if (elTestFileResultBadge) {
@@ -2247,7 +2249,13 @@
     try {
       const res = await fetch("/api/events");
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const events = await res.json();
+      const rawEvents = await res.json();
+      const events = (rawEvents || []).map((ev) => {
+        let m = ev.machine;
+        if (m === "fan_id_00" || m === "fan_00" || m === "machine_1" || m === "m1") m = "Machine A";
+        else if (m === "pump_id_00" || m === "pump_00" || m === "machine_2" || m === "m2") m = "Machine B";
+        return { ...ev, machine: m };
+      });
       state.events = events;
 
       // Smart change detection: only rebuild the table DOM if events or query changed

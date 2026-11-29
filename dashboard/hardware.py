@@ -4,12 +4,12 @@ Provides seamless cross-platform execution on Windows / Linux without crashing
 when GPIO hardware is absent, while driving real GPIO pins on Raspberry Pi 4.
 
 Supports 2-machine, 2-mic independent LED and buzzer logic:
-- Machine 1 (Left / Mic 0):
-  - Green Status LED: BCM 5  (Physical Pin 29) - ON when Machine 1 is normal
-  - Red Alarm LED:    BCM 6  (Physical Pin 31) - ON when Machine 1 has fault
-- Machine 2 (Right / Mic 1):
-  - Green Status LED: BCM 17 (Physical Pin 11) - ON when Machine 2 is normal
-  - Red Alarm LED:    BCM 27 (Physical Pin 13) - ON when Machine 2 has fault
+- Machine A (Left / Mic 0):
+  - Green Status LED: BCM 5  (Physical Pin 29) - ON when Machine A is normal
+  - Red Alarm LED:    BCM 6  (Physical Pin 31) - ON when Machine A has fault
+- Machine B (Right / Mic 1):
+  - Green Status LED: BCM 13 (Physical Pin 33) - ON when Machine B is normal
+  - Red Alarm LED:    BCM 26 (Physical Pin 37) - ON when Machine B has fault
 - Shared Piezo Buzzer:
   - BCM 22 (Physical Pin 15, active_high=False) - ON when either machine alarm debounces
 - Dual INMP441 I2S Microphones:
@@ -25,13 +25,13 @@ from typing import Any
 logger = logging.getLogger("machine_whisperer_hardware")
 
 # Raspberry Pi 4 Hardware Pinout Configuration
-# Machine 1 (Left / Mic 0 - fan_id_00)
+# Machine A (Left / Mic 0)
 BCM_M1_GREEN = 5        # Physical Pin 29
 BCM_M1_RED = 6          # Physical Pin 31
 
-# Machine 2 (Right / Mic 1 - pump_id_00)
-BCM_M2_GREEN = 17       # Physical Pin 11
-BCM_M2_RED = 27         # Physical Pin 13
+# Machine B (Right / Mic 1)
+BCM_M2_GREEN = 13       # Physical Pin 33
+BCM_M2_RED = 26         # Physical Pin 37
 
 # Shared Active-Low Piezo Buzzer
 BCM_BUZZER = 22         # Physical Pin 15 (active_high=False)
@@ -44,7 +44,7 @@ I2S_VOLTAGE_RAIL = "3.3V (Physical Pin 1 / 17)"
 
 
 class RPiHardwareController:
-    """Controls independent Green/Red status LEDs for 2 machines and shared active-low Buzzer."""
+    """Controls independent Green/Red status LEDs for Machine A & Machine B and shared active-low Buzzer."""
 
     def __init__(
         self,
@@ -96,10 +96,10 @@ class RPiHardwareController:
             self.is_real = True
             logger.info(
                 f"[GPIO] Real Raspberry Pi 4 GPIO initialized: "
-                f"M1_Green=BCM {self.m1_green_pin} (Pin 29), "
-                f"M1_Red=BCM {self.m1_red_pin} (Pin 31), "
-                f"M2_Green=BCM {self.m2_green_pin} (Pin 11), "
-                f"M2_Red=BCM {self.m2_red_pin} (Pin 13), "
+                f"Machine_A_Green=BCM {self.m1_green_pin} (Pin 29), "
+                f"Machine_A_Red=BCM {self.m1_red_pin} (Pin 31), "
+                f"Machine_B_Green=BCM {self.m2_green_pin} (Pin 33), "
+                f"Machine_B_Red=BCM {self.m2_red_pin} (Pin 37), "
                 f"Buzzer=BCM {self.buzzer_pin} (Pin 15, active-low)"
             )
         except Exception as err:
@@ -129,17 +129,17 @@ class RPiHardwareController:
         m2_voice: bool = False,
     ):
         """
-        Update independent actuators for Machine 1 and Machine 2:
-        - When both motors normal: M1 GREEN, M2 GREEN, Buzzer OFF
-        - When damaged sound played into mic 0: M1 RED, M2 GREEN, Buzzer ON when debounced (m1_alarm)
-        - When damaged sound played into mic 1: M1 GREEN, M2 RED, Buzzer ON when debounced (m2_alarm)
+        Update independent actuators for Machine A and Machine B:
+        - When both motors normal: Machine A GREEN, Machine B GREEN, Buzzer OFF
+        - When damaged sound played into mic 0: Machine A RED, Machine B GREEN, Buzzer ON when debounced (m1_alarm)
+        - When damaged sound played into mic 1: Machine A GREEN, Machine B RED, Buzzer ON when debounced (m2_alarm)
         - Voice rejection keeps respective machine in GREEN state and buzzer OFF.
         """
-        # Machine 1 Green/Red
+        # Machine A Green/Red
         self.m1_green_state = (not m1_abnormal) or m1_voice
         self.m1_red_state = m1_abnormal and (not m1_voice)
 
-        # Machine 2 Green/Red
+        # Machine B Green/Red
         self.m2_green_state = (not m2_abnormal) or m2_voice
         self.m2_red_state = m2_abnormal and (not m2_voice)
 
@@ -167,8 +167,8 @@ class RPiHardwareController:
                 logger.warning(f"[GPIO] Error updating pin outputs: {e}")
         else:
             logger.debug(
-                f"[MOCK GPIO] M1(Left)={'RED' if self.m1_red_state else 'GREEN'}, "
-                f"M2(Right)={'RED' if self.m2_red_state else 'GREEN'}, "
+                f"[MOCK GPIO] Machine A(Mic 0)={'RED' if self.m1_red_state else 'GREEN'}, "
+                f"Machine B(Mic 1)={'RED' if self.m2_red_state else 'GREEN'}, "
                 f"Buzzer={'ON' if self.buzzer_state else 'OFF'}"
             )
 
@@ -182,12 +182,13 @@ class RPiHardwareController:
     ):
         """
         Update a single machine / mic while ensuring per-channel independence:
-        - When testing mic 0: updates Machine 1 state; if preserve_other is False, ensures Machine 2 is nominal GREEN.
-        - When testing mic 1: updates Machine 2 state; if preserve_other is False, ensures Machine 1 is nominal GREEN.
+        - When testing mic 0 (Machine A): updates Machine A state; if preserve_other is False, ensures Machine B is nominal GREEN.
+        - When testing mic 1 (Machine B): updates Machine B state; if preserve_other is False, ensures Machine A is nominal GREEN.
         - Buzzer sounds only when the active machine alarm debounces (voice rejected sounds never buzz).
         """
-        is_m1 = str(mic_or_machine).lower().strip() in (
-            "0", "mic 0", "mic_0", "mic0", "fan_id_00", "machine_1", "m1", "left", "ch0", "channel 0"
+        s = str(mic_or_machine).lower().strip()
+        is_m1 = s in (
+            "0", "mic 0", "mic_0", "mic0", "machine a", "machine_a", "fan_id_00", "machine_1", "m1", "left", "ch0", "channel 0"
         )
         if is_m1:
             m2_abnormal = self.m2_red_state if preserve_other else False
@@ -225,43 +226,52 @@ class RPiHardwareController:
 
     def get_status(self) -> dict[str, Any]:
         """Return comprehensive hardware pin status for UI telemetry and API."""
+        mach_a_data = {
+            "id": "Machine A",
+            "name": "Machine A (Mic 0 / Left)",
+            "channel": 0,
+            "indicator": "RED" if self.m1_red_state else "GREEN",
+            "green_led": {
+                "bcm": self.m1_green_pin,
+                "physical_pin": 29,
+                "state": self.m1_green_state,
+                "label": "Machine A Green (BCM 5 / Pin 29)",
+            },
+            "red_led": {
+                "bcm": self.m1_red_pin,
+                "physical_pin": 31,
+                "state": self.m1_red_state,
+                "label": "Machine A Red (BCM 6 / Pin 31)",
+            },
+        }
+
+        mach_b_data = {
+            "id": "Machine B",
+            "name": "Machine B (Mic 1 / Right)",
+            "channel": 1,
+            "indicator": "RED" if self.m2_red_state else "GREEN",
+            "green_led": {
+                "bcm": self.m2_green_pin,
+                "physical_pin": 33,
+                "state": self.m2_green_state,
+                "label": "Machine B Green (BCM 13 / Pin 33)",
+            },
+            "red_led": {
+                "bcm": self.m2_red_pin,
+                "physical_pin": 37,
+                "state": self.m2_red_state,
+                "label": "Machine B Red (BCM 26 / Pin 37)",
+            },
+        }
+
         return {
             "platform": "Raspberry Pi 4 (Real GPIO)" if self.is_real else "Windows / Safe Fallback (Mock GPIO)",
             "is_real_gpio": self.is_real,
-            "machine_1": {
-                "id": "fan_id_00",
-                "name": "Machine 1 (Left / Mic 0)",
-                "indicator": "RED" if self.m1_red_state else "GREEN",
-                "green_led": {
-                    "bcm": self.m1_green_pin,
-                    "physical_pin": 29,
-                    "state": self.m1_green_state,
-                    "label": "M1 Green (BCM 5 / Pin 29)",
-                },
-                "red_led": {
-                    "bcm": self.m1_red_pin,
-                    "physical_pin": 31,
-                    "state": self.m1_red_state,
-                    "label": "M1 Red (BCM 6 / Pin 31)",
-                },
-            },
-            "machine_2": {
-                "id": "pump_id_00",
-                "name": "Machine 2 (Right / Mic 1)",
-                "indicator": "RED" if self.m2_red_state else "GREEN",
-                "green_led": {
-                    "bcm": self.m2_green_pin,
-                    "physical_pin": 11,
-                    "state": self.m2_green_state,
-                    "label": "M2 Green (BCM 17 / Pin 11)",
-                },
-                "red_led": {
-                    "bcm": self.m2_red_pin,
-                    "physical_pin": 13,
-                    "state": self.m2_red_state,
-                    "label": "M2 Red (BCM 27 / Pin 13)",
-                },
-            },
+            "machine_a": mach_a_data,
+            "machine_b": mach_b_data,
+            # Backward-compatible aliases
+            "machine_1": mach_a_data,
+            "machine_2": mach_b_data,
             "buzzer": {
                 "bcm": self.buzzer_pin,
                 "physical_pin": 15,
@@ -286,8 +296,8 @@ class RPiHardwareController:
                 "model": "Dual INMP441 I2S Omnidirectional (Stereo)",
                 "voltage": I2S_VOLTAGE_RAIL,
                 "channels": {
-                    "mic_0": "Channel 0 (Left) -> Machine 1 (fan_id_00)",
-                    "mic_1": "Channel 1 (Right) -> Machine 2 (pump_id_00)",
+                    "mic_0": "Channel 0 (Left) -> Machine A",
+                    "mic_1": "Channel 1 (Right) -> Machine B",
                 },
                 "bclk_pin": {
                     "bcm": BCM_I2S_BCLK,
@@ -326,4 +336,3 @@ class RPiHardwareController:
 
 # Global default controller instance for the application
 hardware = RPiHardwareController()
-
